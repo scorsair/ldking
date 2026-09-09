@@ -1,0 +1,918 @@
+mod copier;
+mod elfinfo;
+mod ldconf;
+mod patcher;
+mod planner;
+mod resolver;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use planner::{Kind, PackOptions};
+use resolver::SearchContext;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "ldking",
+    version,
+    about = "Copy an ELF binary with its full dependency closure into a target directory (lddtree-style), repairing rpath when needed. Designed to run inside Docker."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show ELF metadata: interpreter, arch, DT_NEEDED, R[UN]PATH, glibc requirements
+    Show {
+        /// ELF file to inspect
+        path: PathBuf,
+        /// Tree root the paths are resolved against
+        #[arg(long, default_value = "/", value_name = "DIR")]
+        sysroot: PathBuf,
+    },
+    /// Print the recursive dependency tree
+    Tree {
+        /// ELF file to analyse
+        path: PathBuf,
+        /// Tree root the paths are resolved against
+        #[arg(long, default_value = "/", value_name = "DIR")]
+        sysroot: PathBuf,
+        /// Colon-separated extra library search dirs (like LD_LIBRARY_PATH)
+        #[arg(long, value_name = "DIRS")]
+        ld_library_path: Option<String>,
+    },
+    /// Patch R[UN]PATH and/or interpreter of an ELF file
+    Patch {
+        /// ELF file to patch
+        path: PathBuf,
+        /// New R[UN]PATH value (in-place surgery; shorter values always fit)
+        #[arg(long, value_name = "VALUE")]
+        runpath: Option<String>,
+        /// New PT_INTERP path (must not be longer than the current one)
+        #[arg(long, value_name = "PATH")]
+        interp: Option<String>,
+        /// Write to a new file instead of patching in place
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Copy binaries plus their full dependency closure into the output
+    /// directory, mirroring absolute paths. Verifies that every dependency
+    /// resolves inside the assembled tree and exits non-zero on failure.
+    Pack {
+        /// Binary(ies) to pack; repeat the flag for several
+        #[arg(short = 'b', long = "binary", required = true)]
+        binaries: Vec<PathBuf>,
+        /// Target directory (becomes an image root: contains usr/, lib/, ...)
+        #[arg(short = 'o', long = "out", alias = "root")]
+        out: PathBuf,
+        #[arg(long, default_value = "/", value_name = "DIR")]
+        sysroot: PathBuf,
+        /// Colon-separated extra library search dirs (like LD_LIBRARY_PATH)
+        #[arg(long, value_name = "DIRS")]
+        ld_library_path: Option<String>,
+        /// Never copy a library with this soname
+        #[arg(long = "exclude", value_name = "SONAME")]
+        exclude: Vec<String>,
+        /// Copy this soname even when excluded (overrides --exclude)
+        #[arg(long = "include", value_name = "SONAME")]
+        include: Vec<String>,
+        /// Explicit override: set this RUNPATH on every packed binary
+        #[arg(long, value_name = "VALUE")]
+        set_runpath: Option<String>,
+        /// Extra files: SRC or SRC:DEST (image path); symlink aliases are
+        /// preserved and ELF dependencies are closed
+        #[arg(long = "file", value_name = "SRC[:DEST]")]
+        files: Vec<String>,
+        /// Write a JSON manifest of the operation
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
+        /// Skip the final resolution verification
+        #[arg(long)]
+        no_verify: bool,
+        /// Print the plan and exit without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Show { path, sysroot } => cmd_show(&path, &sysroot),
+        Command::Tree {
+            path,
+            sysroot,
+            ld_library_path,
+        } => cmd_tree(&path, &sysroot, ld_library_path.as_deref()),
+        Command::Patch {
+            path,
+            runpath,
+            interp,
+            output,
+        } => cmd_patch(&path, runpath, interp, output),
+        Command::Pack {
+            binaries,
+            out,
+            sysroot,
+            ld_library_path,
+            exclude,
+            include,
+            set_runpath,
+            files,
+            manifest,
+            no_verify,
+            dry_run,
+        } => cmd_pack(PackArgs {
+            binaries,
+            out,
+            sysroot,
+            ld_library_path,
+            exclude,
+            include,
+            set_runpath,
+            files,
+            manifest,
+            no_verify,
+            dry_run,
+        }),
+    }
+}
+
+fn image_of_canonical(real: &Path, sysroot: &Path) -> Result<String> {
+    let sysroot = sysroot
+        .canonicalize()
+        .unwrap_or_else(|_| sysroot.to_path_buf());
+    match real.strip_prefix(&sysroot) {
+        Ok(rel) => {
+            let rel = rel.to_string_lossy();
+            if rel.is_empty() {
+                Ok("/".into())
+            } else {
+                Ok(format!("/{rel}"))
+            }
+        }
+        Err(_) => bail!(
+            "{} is outside sysroot {}",
+            real.display(),
+            sysroot.display()
+        ),
+    }
+}
+
+fn load_binary(path: &Path, sysroot: &Path) -> Result<elfinfo::ElfInfo> {
+    let real = path
+        .canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))?;
+    let image = image_of_canonical(&real, sysroot)?;
+    elfinfo::ElfInfo::load(&real, image)
+}
+
+/// Image path of the user-specified path when it addresses the same file
+/// through a symlink alias: the alias chain is recreated in the output so
+/// both the original symlink path and the resolved file exist there.
+/// Returns None when the path is relative-resolved outside the sysroot or
+/// equals the destination (no alias to recreate).
+fn symlink_alias(user_path: &Path, sysroot: &Path, dest: &str) -> Option<String> {
+    let sys_c = std::fs::canonicalize(sysroot).unwrap_or_else(|_| sysroot.to_path_buf());
+    let abs = if user_path.is_absolute() {
+        user_path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(user_path)
+    };
+    let norm = planner::normalize_lexical(&abs.to_string_lossy());
+    let rel = norm.strip_prefix(sys_c.to_string_lossy().as_ref())?;
+    let image = planner::normalize_lexical(&format!("/{rel}"));
+    if image == dest { None } else { Some(image) }
+}
+
+fn cmd_show(path: &Path, sysroot: &Path) -> Result<()> {
+    let info = load_binary(path, sysroot)?;
+    println!("file:          {}", info.real_path.display());
+    println!("image path:    {}", info.image_path);
+    println!("arch:          {}", info.machine_str());
+    println!("libc:          {}", info.flavor.name());
+    match &info.interp {
+        Some(i) => println!("interpreter:   {i}"),
+        None => println!("interpreter:   (none, static)"),
+    }
+    if let Some(s) = &info.soname {
+        println!("soname:        {s}");
+    }
+    if let Some(rp) = &info.rpath {
+        println!("rpath:         {rp}");
+    }
+    if let Some(rp) = &info.runpath {
+        println!("runpath:       {rp}");
+    }
+    if !info.needed.is_empty() {
+        println!("needed:");
+        for n in &info.needed {
+            println!("  {n}");
+        }
+    }
+    for (file, versions) in &info.verneed {
+        println!("verneed:       {file} -> {}", versions.join(", "));
+    }
+    if let Some((mj, mn)) = info.glibc_max() {
+        println!("glibc max:     {mj}.{mn}");
+    }
+    Ok(())
+}
+
+fn cmd_tree(path: &Path, sysroot: &Path, ld_library_path: Option<&str>) -> Result<()> {
+    let mut ctx = SearchContext::new(sysroot, ld_library_path);
+    let info = load_binary(path, sysroot)?;
+    println!("{}", info.image_path);
+    walk_tree(
+        &mut ctx,
+        &info,
+        None,
+        "",
+        &mut std::collections::HashSet::new(),
+    );
+    Ok(())
+}
+
+fn walk_tree(
+    ctx: &mut SearchContext,
+    info: &elfinfo::ElfInfo,
+    exec: Option<&elfinfo::ElfInfo>,
+    prefix: &str,
+    seen: &mut std::collections::HashSet<PathBuf>,
+) {
+    let n = info.needed.len();
+    for (i, needed) in info.needed.iter().enumerate() {
+        let last = i + 1 == n;
+        let branch = if last { "`-- " } else { "|-- " };
+        match ctx.resolve(needed, info, exec) {
+            Some((img, host)) => {
+                println!("{prefix}{branch}{needed} -> {img}");
+                if let Ok(real) = host.canonicalize()
+                    && seen.insert(real.clone())
+                    && let Ok(dep) = elfinfo::ElfInfo::load(&real, img.clone())
+                {
+                    let np = format!("{prefix}{}", if last { "    " } else { "|   " });
+                    walk_tree(ctx, &dep, None, &np, seen);
+                }
+            }
+            None => println!("{prefix}{branch}{needed} -> (not found)"),
+        }
+    }
+}
+
+fn cmd_patch(
+    path: &Path,
+    runpath: Option<String>,
+    interp: Option<String>,
+    output: Option<PathBuf>,
+) -> Result<()> {
+    if runpath.is_none() && interp.is_none() {
+        bail!("nothing to do: pass --runpath and/or --interp");
+    }
+    let mut bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    if let Some(rp) = &runpath {
+        let outcome = patcher::set_runpath(&mut bytes, rp)?;
+        println!("runpath: {} ({})", rp, outcome.describe());
+    }
+    if let Some(ip) = &interp {
+        patcher::set_interp(&mut bytes, ip)?;
+        println!("interp: {ip}");
+    }
+    match output {
+        Some(out) => {
+            std::fs::write(&out, &bytes).with_context(|| format!("write {}", out.display()))?;
+            let perms = std::fs::metadata(path)?.permissions();
+            std::fs::set_permissions(&out, perms)?;
+            println!("written: {}", out.display());
+        }
+        None => {
+            let perms = std::fs::metadata(path)?.permissions();
+            std::fs::write(path, &bytes).with_context(|| format!("write {}", path.display()))?;
+            std::fs::set_permissions(path, perms)?;
+            println!("patched in place: {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+struct PackArgs {
+    binaries: Vec<PathBuf>,
+    out: PathBuf,
+    sysroot: PathBuf,
+    ld_library_path: Option<String>,
+    exclude: Vec<String>,
+    include: Vec<String>,
+    set_runpath: Option<String>,
+    files: Vec<String>,
+    manifest: Option<PathBuf>,
+    no_verify: bool,
+    dry_run: bool,
+}
+
+/// Safety rails for the output directory: never write to `/`, never write
+/// into the sysroot itself, never overwrite a source file (packing to a
+/// parent of the binaries would otherwise patch the originals in place).
+fn guard_out(out: &Path, sysroot: &Path, plan: &planner::PackPlan) -> Result<()> {
+    let out_c = std::fs::canonicalize(out).unwrap_or_else(|_| out.to_path_buf());
+    if out_c == Path::new("/") {
+        bail!("refusing to use / as the output directory");
+    }
+    let sys_c = std::fs::canonicalize(sysroot).unwrap_or_else(|_| sysroot.to_path_buf());
+    if out_c == sys_c {
+        bail!(
+            "output directory {} equals sysroot — this would modify the source tree",
+            out_c.display()
+        );
+    }
+    for it in &plan.items {
+        let Some(src) = &it.src else { continue };
+        let dest = out_c.join(it.dest.trim_start_matches('/'));
+        let same = match (std::fs::metadata(&dest), std::fs::metadata(src)) {
+            (Ok(d), Ok(s)) => {
+                use std::os::unix::fs::MetadataExt;
+                d.dev() == s.dev() && d.ino() == s.ino()
+            }
+            _ => false,
+        };
+        if same {
+            bail!(
+                "output would overwrite its own source file {} (choose a different --out)",
+                src.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_pack(a: PackArgs) -> Result<()> {
+    let mut ctx = SearchContext::new(&a.sysroot, a.ld_library_path.as_deref());
+    let mut binaries = Vec::new();
+    for b in &a.binaries {
+        let real = b
+            .canonicalize()
+            .with_context(|| format!("resolve {}", b.display()))?;
+        let image = image_of_canonical(&real, &a.sysroot)?;
+        let alias_image = symlink_alias(b, &a.sysroot, &image);
+        binaries.push(planner::BinaryRef {
+            real_path: real,
+            image_path: image,
+            alias_image,
+        });
+    }
+
+    let mut files = Vec::new();
+    for f in &a.files {
+        let (src, dest) = match f.split_once(':') {
+            Some((s, d)) => (s.to_string(), d.to_string()),
+            None => {
+                let real = Path::new(f)
+                    .canonicalize()
+                    .with_context(|| format!("resolve {f}"))?;
+                (f.clone(), image_of_canonical(&real, &a.sysroot)?)
+            }
+        };
+        let real = Path::new(&src)
+            .canonicalize()
+            .with_context(|| format!("resolve {src}"))?;
+        let alias_image = symlink_alias(Path::new(&src), &a.sysroot, &dest);
+        files.push(planner::FileRef {
+            real_path: real,
+            dest,
+            alias_image,
+        });
+    }
+
+    let opts = PackOptions {
+        user_excludes: a.exclude.clone(),
+        user_includes: a.include.clone(),
+        set_runpath: a.set_runpath.clone(),
+    };
+
+    let mut plan = planner::build_plan(&binaries, &files, &opts, &mut ctx)?;
+
+    guard_out(&a.out, &a.sysroot, &plan)?;
+
+    print_plan(&plan);
+
+    if a.dry_run {
+        println!("\ndry run: nothing written");
+        return Ok(());
+    }
+
+    copier::materialize(&a.out, &plan.items)?;
+    println!(
+        "\npacked {} file(s) into {}",
+        plan.items.len(),
+        a.out.display()
+    );
+
+    apply_patches(&a.out, &plan)?;
+
+    if !a.no_verify {
+        verify_tree(&a.out, &mut plan, &opts)?;
+    }
+
+    if let Some(mpath) = &a.manifest {
+        write_manifest(mpath, &a.out, &plan)?;
+    }
+
+    if !plan.warnings.is_empty() {
+        println!("\nwarnings:");
+        for w in &plan.warnings {
+            println!("  - {w}");
+        }
+    }
+    Ok(())
+}
+
+fn print_plan(plan: &planner::PackPlan) {
+    let kind_tag = |k: Kind| match k {
+        Kind::Binary => "exe ",
+        Kind::Lib => "lib ",
+        Kind::Interp => "intp",
+    };
+    println!("plan:");
+    for item in &plan.items {
+        match (&item.src, &item.link_target) {
+            (Some(src), _) => println!(
+                "  + [{}] {:<55} <- {}",
+                kind_tag(item.kind),
+                item.dest,
+                src.display()
+            ),
+            (None, Some(t)) => println!("  + [{}] {:<55} -> {}", kind_tag(item.kind), item.dest, t),
+            _ => {}
+        }
+    }
+    if !plan.patches.is_empty() {
+        println!("patches:");
+        for p in &plan.patches {
+            if let Some(rp) = &p.new_runpath {
+                println!(
+                    "  ~ [{}] {} runpath: {} (was: {})",
+                    kind_tag(p.kind),
+                    p.dest,
+                    rp,
+                    p.old_runpath.as_deref().unwrap_or("(none)")
+                );
+            }
+        }
+    }
+}
+
+fn apply_patches(out: &Path, plan: &planner::PackPlan) -> Result<()> {
+    let mut errors: Vec<String> = Vec::new();
+    for p in &plan.patches {
+        let Some(rp) = &p.new_runpath else { continue };
+        let dest = out.join(p.dest.trim_start_matches('/'));
+        let mut bytes = std::fs::read(&dest).with_context(|| format!("read {}", dest.display()))?;
+        let outcome = patcher::set_runpath(&mut bytes, rp);
+        match outcome {
+            Ok(o) => {
+                println!("patched {} runpath -> {} ({})", p.dest, rp, o.describe());
+                let perms = std::fs::metadata(&dest)?.permissions();
+                std::fs::write(&dest, &bytes)
+                    .with_context(|| format!("write {}", dest.display()))?;
+                std::fs::set_permissions(&dest, perms)?;
+            }
+            Err(e) => {
+                let msg = format!("runpath {}: {e}", p.dest);
+                if p.optional {
+                    println!("warning: {msg}");
+                } else {
+                    errors.push(msg);
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        bail!("patching failed:\n  {}", errors.join("\n  "));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Verification: simulate the target-tree resolution for every copied object,
+// repair R[UN]PATH when a dependency lives outside the object's search rules,
+// then run the real loader inside the assembled tree.
+// ---------------------------------------------------------------------------
+
+/// Simulate ld.so search inside the assembled tree rooted at `out`.
+fn resolvable_in_root(
+    out: &Path,
+    needed: &str,
+    obj: &planner::PlannedObject,
+    conf_dirs: &[String],
+) -> bool {
+    let obj_dir = match obj.dest.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => obj.dest[..i].to_string(),
+        None => "/".to_string(),
+    };
+
+    let host_has = |dir: &str| -> bool {
+        out.join(dir.trim_start_matches('/'))
+            .join(needed)
+            .symlink_metadata()
+            .is_ok_and(|m| !m.file_type().is_dir())
+    };
+
+    // path-like DT_NEEDED
+    if needed.contains('/') {
+        return out.join(needed.trim_start_matches('/')).is_file();
+    }
+
+    // 1. DT_RPATH chain, 2. DT_RUNPATH (with $ORIGIN = object's dest dir)
+    let mut scope_rpaths: Vec<String> = Vec::new();
+    if obj.runpath.is_none()
+        && let Some(rp) = &obj.rpath
+    {
+        scope_rpaths.extend(resolver::expand_path_list(rp, &obj_dir));
+    }
+    if let Some(rp) = &obj.runpath {
+        scope_rpaths.extend(resolver::expand_path_list(rp, &obj_dir));
+    }
+    if scope_rpaths.iter().any(|d| host_has(d)) {
+        return true;
+    }
+
+    // 3. ld.so.conf dirs of the target tree, 4. compiled-in defaults
+    let mut dirs: Vec<String> = conf_dirs.to_vec();
+    dirs.extend(elfinfo::default_dirs(
+        obj.machine,
+        elfinfo::LibcFlavor::Glibc,
+    ));
+    dirs.extend(elfinfo::default_dirs(
+        obj.machine,
+        elfinfo::LibcFlavor::Musl,
+    ));
+    dirs.iter().any(|d| host_has(d))
+}
+
+/// Target-tree resolution simulation, rpath repair, then the live loader run.
+fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> Result<()> {
+    let conf_dirs = ldconf::parse_ld_conf(&out.join("etc/ld.so.conf"), 0).unwrap_or_default();
+    let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
+    let includes: std::collections::HashSet<&String> = opts.user_includes.iter().collect();
+
+    // dest -> objects map for repair lookups (file name -> dest dir)
+    let copied_by_name: std::collections::HashMap<String, Vec<&planner::PlannedObject>> = {
+        let mut m: std::collections::HashMap<String, Vec<&planner::PlannedObject>> =
+            std::collections::HashMap::new();
+        for o in &plan.objects {
+            let name = Path::new(&o.dest)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            m.entry(name).or_default().push(o);
+        }
+        m
+    };
+
+    // 1. simulate + collect repairs: obj dest -> missing search dirs
+    let mut repairs: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for obj in &plan.objects {
+        let obj_dir = match obj.dest.rfind('/') {
+            Some(0) => "/".to_string(),
+            Some(i) => obj.dest[..i].to_string(),
+            None => "/".to_string(),
+        };
+        for needed in &obj.needed {
+            if excludes.contains(&needed) && !includes.contains(&needed) {
+                continue;
+            }
+            if resolvable_in_root(out, needed, obj, &conf_dirs) {
+                continue;
+            }
+            let dir = copied_by_name.get(needed).and_then(|v| v.first()).map(|o| {
+                let d = o.dest.clone();
+                match d.rfind('/') {
+                    Some(0) => "/".to_string(),
+                    Some(i) => d[..i].to_string(),
+                    None => "/".to_string(),
+                }
+            });
+            match dir {
+                // lib sits next to the object: $ORIGIN covers it
+                Some(d) => {
+                    let v = if d == obj_dir {
+                        "$ORIGIN".to_string()
+                    } else {
+                        d
+                    };
+                    let e = repairs.entry(obj.dest.clone()).or_default();
+                    if !e.contains(&v) {
+                        e.push(v);
+                    }
+                }
+                None => bail!(
+                    "verification failed: `{needed}` (required by {}) was not copied and \
+                     does not resolve inside the target tree",
+                    obj.dest
+                ),
+            }
+        }
+    }
+
+    // 2. apply repairs: keep only R[UN]PATH dirs that exist in the target
+    // tree (the rest is useless, see patchelf --shrink-rpath) and add the
+    // missing ones. The shrunk+repaired value is almost always shorter than
+    // the original string, so it fits in place.
+    if !repairs.is_empty() {
+        println!("\nrepairing rpath:");
+        for (obj_dest, missing) in &repairs {
+            let obj = plan.objects.iter().find(|o| &o.dest == obj_dest).unwrap();
+            let existing = obj.runpath.as_ref().or(obj.rpath.as_ref());
+            let mut parts: Vec<String> = existing
+                .map(|e| {
+                    e.split(':')
+                        .filter(|p| {
+                            p.starts_with('$')
+                                || out
+                                    .join(p.trim_start_matches('/'))
+                                    .symlink_metadata()
+                                    .is_ok()
+                        })
+                        .map(|p| p.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for m in missing {
+                if !parts.contains(m) {
+                    parts.push(m.clone());
+                }
+            }
+            let new_value = parts.join(":");
+            if existing == Some(&new_value) {
+                continue;
+            }
+            let host = out.join(obj_dest.trim_start_matches('/'));
+            let mut bytes =
+                std::fs::read(&host).with_context(|| format!("read {}", host.display()))?;
+            let outcome = patcher::set_runpath(&mut bytes, &new_value)
+                .with_context(|| format!("repair rpath of {obj_dest}"))?;
+            let perms = std::fs::metadata(&host)?.permissions();
+            std::fs::write(&host, &bytes).with_context(|| format!("write {}", host.display()))?;
+            std::fs::set_permissions(&host, perms)?;
+            println!(
+                "  ~ {} runpath: {} ({})",
+                obj_dest,
+                new_value,
+                outcome.describe()
+            );
+            plan.patches.push(planner::ObjectPatch {
+                dest: obj_dest.clone(),
+                kind: obj.kind,
+                new_runpath: Some(new_value.clone()),
+                old_runpath: obj.runpath.clone().or(obj.rpath.clone()),
+                optional: false,
+            });
+            // update in-memory object so the next simulation sees it
+            let o = plan
+                .objects
+                .iter_mut()
+                .find(|o| &o.dest == obj_dest)
+                .unwrap();
+            if o.runpath.is_some() {
+                o.runpath = Some(new_value);
+            } else if o.rpath.is_some() {
+                o.rpath = Some(new_value);
+            } else {
+                o.runpath = Some(new_value);
+            }
+        }
+    }
+
+    // 3. re-simulate to be sure
+    for obj in &plan.objects {
+        for needed in &obj.needed {
+            if excludes.contains(&needed) && !includes.contains(&needed) {
+                continue;
+            }
+            if !resolvable_in_root(out, needed, obj, &conf_dirs) {
+                bail!(
+                    "verification failed: `{needed}` (required by {}) does not resolve \
+                     inside the target tree",
+                    obj.dest
+                );
+            }
+        }
+    }
+    println!("verification: all dependencies resolve inside the tree");
+
+    // 4. live check with the real loader
+    live_check(out, plan)?;
+    Ok(())
+}
+
+fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
+    let is_root = uid0();
+    for obj in plan.objects.iter().filter(|o| o.kind == Kind::Binary) {
+        let Some(interp) = &obj.interp else {
+            println!("verify {}: static binary, nothing to check", obj.dest);
+            continue;
+        };
+        let is_musl = interp.contains("musl");
+        if is_musl {
+            println!(
+                "verify {}: musl loader does not support --list, skipped (static simulation passed)",
+                obj.dest
+            );
+            continue;
+        }
+        let (cmd, label) = if is_root {
+            (
+                std::process::Command::new("chroot")
+                    .arg(out)
+                    .arg(interp)
+                    .arg("--list")
+                    .arg(&obj.dest)
+                    .output(),
+                "chroot",
+            )
+        } else {
+            (
+                std::process::Command::new(out.join(interp.trim_start_matches('/')))
+                    .arg("--list")
+                    .arg(out.join(obj.dest.trim_start_matches('/')))
+                    .output(),
+                "approximate (no chroot)",
+            )
+        };
+        println!("verify ({label}): {interp} --list {}", obj.dest);
+        match cmd {
+            Ok(o) => {
+                let out_text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                print!("{}", String::from_utf8_lossy(&o.stdout));
+                if !o.stderr.is_empty() {
+                    eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                }
+                let bad = [
+                    "not found",
+                    "cannot open shared object file",
+                    "error while loading",
+                ]
+                .iter()
+                .any(|m| out_text.contains(m));
+                if bad {
+                    bail!(
+                        "verification failed for {} (loader reported missing libraries)",
+                        obj.dest
+                    );
+                }
+                if !o.status.success() {
+                    bail!(
+                        "verification failed for {}: loader exited with {}",
+                        obj.dest,
+                        o.status
+                    );
+                }
+            }
+            Err(e) => bail!("verification failed for {}: {e}", obj.dest),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// JSON manifest
+// ---------------------------------------------------------------------------
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_manifest(path: &Path, out_root: &Path, plan: &planner::PackPlan) -> Result<()> {
+    let mut s = String::new();
+    s.push_str("{\n");
+    s.push_str(&format!(
+        "  \"out\": \"{}\",\n",
+        json_escape(&out_root.display().to_string())
+    ));
+    match plan.glibc_required {
+        Some((mj, mn)) => s.push_str(&format!("  \"glibc_required\": \"{mj}.{mn}\",\n")),
+        None => s.push_str("  \"glibc_required\": null,\n"),
+    }
+
+    s.push_str("  \"binaries\": [\n");
+    let bins: Vec<_> = plan
+        .objects
+        .iter()
+        .filter(|o| o.kind == Kind::Binary)
+        .collect();
+    for (i, o) in bins.iter().enumerate() {
+        s.push_str(&format!(
+            "    {{\"src\": \"{}\", \"dest\": \"{}\"}}{}\n",
+            json_escape(&o.src.display().to_string()),
+            json_escape(&o.dest),
+            if i + 1 < bins.len() { "," } else { "" }
+        ));
+    }
+    s.push_str("  ],\n");
+
+    s.push_str("  \"files\": [\n");
+    let files: Vec<_> = plan
+        .items
+        .iter()
+        .filter(|it| it.src.is_some() && it.kind != Kind::Binary)
+        .collect();
+    for (i, it) in files.iter().enumerate() {
+        let kind = match it.kind {
+            Kind::Lib => "lib",
+            Kind::Interp => "interp",
+            Kind::Binary => "bin",
+        };
+        s.push_str(&format!(
+            "    {{\"src\": \"{}\", \"dest\": \"{}\", \"kind\": \"{}\"}}{}\n",
+            json_escape(&it.src.as_ref().unwrap().display().to_string()),
+            json_escape(&it.dest),
+            kind,
+            if i + 1 < files.len() { "," } else { "" }
+        ));
+    }
+    s.push_str("  ],\n");
+
+    s.push_str("  \"symlinks\": [\n");
+    let links: Vec<_> = plan
+        .items
+        .iter()
+        .filter(|it| it.link_target.is_some())
+        .collect();
+    for (i, it) in links.iter().enumerate() {
+        s.push_str(&format!(
+            "    {{\"dest\": \"{}\", \"target\": \"{}\"}}{}\n",
+            json_escape(&it.dest),
+            json_escape(it.link_target.as_ref().unwrap()),
+            if i + 1 < links.len() { "," } else { "" }
+        ));
+    }
+    s.push_str("  ],\n");
+
+    s.push_str("  \"patches\": [\n");
+    for (i, p) in plan.patches.iter().enumerate() {
+        s.push_str(&format!(
+            "    {{\"dest\": \"{}\", \"old_runpath\": {}, \"new_runpath\": {}}}{}\n",
+            json_escape(&p.dest),
+            p.old_runpath
+                .as_deref()
+                .map_or("null".to_string(), |v| format!("\"{}\"", json_escape(v))),
+            p.new_runpath
+                .as_deref()
+                .map_or("null".to_string(), |v| format!("\"{}\"", json_escape(v))),
+            if i + 1 < plan.patches.len() { "," } else { "" }
+        ));
+    }
+    s.push_str("  ],\n");
+
+    s.push_str("  \"warnings\": [\n");
+    for (i, w) in plan.warnings.iter().enumerate() {
+        s.push_str(&format!(
+            "    \"{}\"{}\n",
+            json_escape(w),
+            if i + 1 < plan.warnings.len() { "," } else { "" }
+        ));
+    }
+    s.push_str("  ]\n}\n");
+
+    std::fs::write(path, s).with_context(|| format!("write {}", path.display()))?;
+    println!("manifest written: {}", path.display());
+    Ok(())
+}
+
+fn uid0() -> bool {
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:")
+                && let Some(uid) = rest.split_whitespace().next()
+            {
+                return uid == "0";
+            }
+        }
+    }
+    false
+}

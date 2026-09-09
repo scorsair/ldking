@@ -1,0 +1,231 @@
+# ldking
+
+[![Crates.io](https://img.shields.io/crates/v/ldking.svg)](https://crates.io/crates/ldking)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
+[![Build](https://github.com/ldking/ldking/actions/workflows/ci.yml/badge.svg)](https://github.com/ldking/ldking/actions/workflows/ci.yml)
+
+**ldking** copies an ELF binary together with its *full dependency closure* into a target
+directory — [lddtree](https://wiki.gentoo.org/wiki/Hardened/PaX_Utilities)-style — and repairs
+`R[UN]PATH` when needed. It is designed to run *inside* a Docker build container: it does not
+build images or generate Dockerfiles, it just guarantees that the assembled tree resolves
+every dependency and exits non-zero if it does not.
+
+```
+$ ldking pack -b /usr/local/bin/mytool -o /out
+plan:
+  + [exe ] /usr/local/bin/mytool                                  <- /usr/local/bin/mytool
+  + [lib ] /usr/lib/x86_64-linux-gnu/libfoo.so.1                  -> /usr/lib/x86_64-linux-gnu/libfoo.so.1.0.0
+  + [lib ] /usr/lib/x86_64-linux-gnu/libfoo.so.1.0.0              <- /usr/lib/x86_64-linux-gnu/libfoo.so.1.0.0
+  + [intp] /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2         <- /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+  + [lib ] /lib64/ld-linux-x86-64.so.2                            -> /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+  + [lib ] /usr/lib/x86_64-linux-gnu/libc.so.6                    <- /usr/lib/x86_64-linux-gnu/libc.so.6
+packed 6 file(s) into /out
+verification: all dependencies resolve inside the tree
+```
+
+## Why
+
+Distroless images contain no shell, no package manager and no ldconfig — you cannot "just run
+ldd and copy". ldking solves the last-mile problem of minimal container images:
+
+- **Pure Rust ELF parsing** ([goblin](https://crates.io/crates/goblin)) instead of executing
+  `ldd` — safe for untrusted binaries and architecture-independent.
+- **Loader-faithful resolution**: it reproduces the glibc/musl `ld.so` search order
+  (`DT_RPATH` → `LD_LIBRARY_PATH` → `DT_RUNPATH` → `ld.so.conf` → default dirs, with
+  `$ORIGIN` expansion) instead of relying on `/etc/ld.so.cache`, whose binary format is an
+  implementation detail that changed between glibc releases.
+- **Verifiable contract**: after packing, ldking *simulates* the target-tree resolution for
+  every copied object, repairs broken search rules, then runs the real loader
+  (`chroot <out> <interp> --list <dest>`) — exit 0 means the tree is self-contained.
+
+## Features
+
+- **Full closure**: binary + all recursive dependencies, including libc and the dynamic
+  loader. Paths are mirrored, so the tree merges into `/` of the target image as is.
+- **rpath repair**: during verification, `R[UN]PATH` directories that do not exist in the
+  target tree are dropped (like `patchelf --shrink-rpath`) and missing directories are added
+  (`$ORIGIN` when the library sits next to the object). All edits are in-place ELF surgery —
+  the file is never rebuilt.
+- **`DF_1_ORIGIN` safety**: when a repaired `R[UN]PATH` uses `$ORIGIN`, ldking sets the
+  `DF_1_ORIGIN` flag in `DT_FLAGS_1` so the token also expands in secure-execution mode
+  (setuid transitions).
+- **Symlink contracts**: every path you specify through a symlink (binary `-b`, extra file
+  `--file`) resolves to the real file and preserves the structure — the whole symlink chain
+  is recreated with relative targets that always resolve inside the tree, robust to
+  merged-usr layouts (`/lib → usr/lib`).
+- **`--file SRC[:DEST]`**: extra files and plugins; if the payload is a dynamic ELF object,
+  its dependencies are closed too. Non-ELF payloads are copied as plain files.
+- **JSON manifest** (`--manifest`): machine-readable record of every copy, symlink, patch
+  and warning for CI pipelines.
+- **32/64-bit, glibc/musl/uClibc awareness**, glibc symbol-version report
+  (`GLIBC_2.34` max) from `.gnu.version_r`.
+
+## Install
+
+```sh
+cargo install ldking
+```
+
+Or build from source:
+
+```sh
+git clone https://github.com/ldking/ldking
+cd ldking
+cargo build --release
+# target/release/ldking (~1.1 MiB, LTO, stripped)
+```
+
+## Usage
+
+```
+ldking pack -b BIN [-b BIN2] -o DIR [OPTIONS]
+ldking tree|show|patch ...
+```
+
+### pack
+
+```sh
+ldking pack -b /usr/local/bin/mytool -o /out
+```
+
+| Option | Description |
+|--------|-------------|
+| `-b, --binary <PATH>` | Binary to pack; repeat for several |
+| `-o, --out <DIR>` | Target directory (becomes an image root) |
+| `--sysroot <DIR>` | Resolve dependencies against this tree instead of `/` |
+| `--ld-library-path <DIRS>` | Extra search dirs, like `LD_LIBRARY_PATH` |
+| `--exclude <SONAME>` | Never copy a library with this soname |
+| `--include <SONAME>` | Force-copy despite `--exclude` |
+| `--set-runpath <VALUE>` | Explicit `RUNPATH` override on every packed binary |
+| `--file SRC[:DEST]` | Extra file/plugin; ELF dependencies are closed |
+| `--manifest <PATH>` | Write a JSON manifest |
+| `--no-verify` | Skip the final verification |
+| `--dry-run` | Print the plan and exit |
+
+### tree / show / patch
+
+```sh
+ldking tree /usr/bin/objdump              # recursive dependency tree
+ldking show /usr/bin/objdump              # interp, arch, needed, R[UN]PATH, glibc versions
+ldking patch ./tool --runpath '$ORIGIN'   # in-place R[UN]PATH surgery
+```
+
+## Docker recipes
+
+### Distroless (recommended)
+
+```dockerfile
+FROM rust:1 AS build
+COPY . /src
+WORKDIR /src
+RUN cargo build --release
+# build your tool here, then:
+RUN ldking pack -b /src/target/release/mytool -o /out
+
+FROM gcr.io/distroless/base-debian12
+COPY --from=build /out/ /
+ENTRYPOINT ["/usr/local/bin/mytool"]
+```
+
+The tree mirrors absolute paths (`/out/usr/lib/...`), so `COPY /out/ /` merges it into `/`
+and the loader's default search paths find everything without any patching in the common
+case.
+
+### FROM scratch
+
+Bundle libc and the loader too (the closure is complete by default), and optionally move the
+executable with an alias:
+
+```dockerfile
+FROM build
+RUN ldking pack -b /src/target/release/mytool -o /out
+
+FROM scratch
+COPY --from=build /out/ /
+ENTRYPOINT ["/src/target/release/mytool"]
+```
+
+### In CI
+
+```sh
+ldking pack -b ./mytool -o /out --manifest manifest.json
+```
+
+Failures exit non-zero with the exact missing dependency, so `docker build` stops at the
+offending layer.
+
+## How it works
+
+```
+            ┌────────────┐   1. analyse (goblin): PT_INTERP, DT_NEEDED,
+ binary ───►│  analyse   │      DT_RPATH/RUNPATH, e_machine, .gnu.version_r
+            └─────┬──────┘
+                  ▼
+            ┌────────────┐   2. resolve: ld.so search order against the
+            │  resolve   │      sysroot (rpath/$ORIGIN → LDLP → runpath →
+            └─────┬──────┘      ld.so.conf → default dirs), BFS + dedupe
+                  ▼
+            ┌────────────┐   3. materialise: mirror paths, symlink chains
+            │ materialise│      (relative targets), permissions preserved
+            └─────┬──────┘
+                  ▼
+            ┌────────────┐   4. verify: simulate ld.so inside the tree,
+            │   verify   │      repair R[UN]PATH (shrink + $ORIGIN),
+            └─────┬──────┘      chroot + real loader `--list`
+                  ▼
+            /out  ──►  COPY into any image
+```
+
+### Verification contract
+
+1. **Simulation** — for every copied ELF object, every `DT_NEEDED` entry must resolve
+   inside the assembled tree (using the object's own `R[UN]PATH` with `$ORIGIN` mapped to
+   its destination directory, the tree's `ld.so.conf`, and the loader's default dirs).
+2. **Repair** — otherwise, directories that do not exist in the tree are dropped from the
+   object's `R[UN]PATH` and the missing directory is added (`$ORIGIN` when the library sits
+   next to the object). All edits are in-place: strings are replaced when they fit or moved
+   into unused `dynstr` space found via referenced-interval tracking; new dynamic entries
+   only use spare `DT_NULL` slots. If nothing fits, ldking exits non-zero with guidance.
+3. **Re-simulation** — the repair loop repeats until everything resolves.
+4. **Live check** — the real loader runs inside the tree
+   (`chroot <out> <interp> --list <dest>`, or an overlay approximation without root) and the
+   output is scanned for missing-library reports.
+
+Static binaries skip the live check. musl loaders do not implement `--list`; for those the
+simulation is still enforced and a note is printed.
+
+## Manifest
+
+```json
+{
+  "out": "/out",
+  "glibc_required": "2.34",
+  "binaries":  [ { "src": "/usr/local/bin/mytool", "dest": "/usr/local/bin/mytool" } ],
+  "files":     [ { "src": "/usr/lib/x86_64-linux-gnu/libc.so.6", "dest": "/usr/lib/x86_64-linux-gnu/libc.so.6", "kind": "lib" } ],
+  "symlinks":  [ { "dest": "/lib64/ld-linux-x86-64.so.2", "target": "../usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" } ],
+  "patches":   [ { "dest": "/usr/local/bin/mytool", "old_runpath": "/opt/broken", "new_runpath": "$ORIGIN" } ],
+  "warnings":  []
+}
+```
+
+## Limitations
+
+- `dlopen`-ed plugins are invisible to static analysis — add them with `--file`.
+- Adding a *new* dynamic entry requires a spare `DT_NULL` slot; when absent, repairs fall
+  back to shrinking, and explicit `--set-runpath` may fail with rebuild guidance.
+- Patching supports little-endian ELF only (big-endian parsing works, patching refuses).
+- The non-root verification runs the loader with a host overlay and is approximate; run as
+  root in Docker for the exact `chroot` check.
+
+## Development
+
+```sh
+cargo test          # unit + integration tests (fixtures are compiled with cc when available)
+cargo clippy --all-targets
+cargo build --release
+```
+
+## License
+
+[MIT](LICENSE)

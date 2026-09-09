@@ -1,0 +1,18 @@
+[package]
+name = "ldking"
+version = "0.1.0"
+edition = "2024"
+description = "Copy an ELF binary with its full dependency closure and repair rpath — built for distroless containers"
+license = "MIT"
+repository = "https://github.com/ldking/ldking"
+keywords = ["elf", "docker", "distroless", "ldd", "container"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+goblin = { version = "0.10", default-features = false, features = ["std", "elf64", "elf32", "endian_fd"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+strip = true
+lto = true

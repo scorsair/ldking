@@ -1,0 +1,500 @@
+//! End-to-end tests for the Docker-oriented contract:
+//! `ldking pack -b BIN -o DIR` mirrors the dependency closure, repairs
+//! R[UN]PATH when needed, verifies resolution inside the assembled tree and
+//! exits non-zero on failure. Fixtures are compiled with `cc`; tests skip
+//! gracefully when no C compiler is available.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn have_cc() -> bool {
+    Command::new("cc")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+struct Fixture {
+    dir: PathBuf,
+    main: PathBuf,
+    lib: PathBuf,
+}
+
+/// Builds `libadd3.so` (shared lib) and `main` (exe) linked against it with a
+/// deliberately long, nonexistent RUNPATH to exercise relocation.
+fn build_fixture(tag: &str) -> Fixture {
+    let dir = std::env::temp_dir().join(format!("ldking-test-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.c"),
+        "int add3(int a, int b, int c) { return a + b + c; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.c"),
+        "extern int add3(int, int, int);\nint main(void) { return add3(1, 2, 3); }\n",
+    )
+    .unwrap();
+
+    let lib = dir.join("libadd3.so");
+    let main = dir.join("main");
+    let ok = Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg("-o")
+        .arg(&lib)
+        .arg(dir.join("lib.c"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "failed to build libadd3.so");
+    let ok = Command::new("cc")
+        .arg("-o")
+        .arg(&main)
+        .arg(dir.join("main.c"))
+        .arg("-L")
+        .arg(&dir)
+        .arg("-ladd3")
+        .args(["-Wl,-rpath,/opt/some/very/long/original/path"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "failed to build main");
+    Fixture { dir, main, lib }
+}
+
+fn ldking() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_ldking"))
+}
+
+fn pack_out(args: &[&str]) -> (String, String, bool) {
+    let out = Command::new(ldking()).args(args).output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.success(),
+    )
+}
+
+fn show(path: &Path) -> String {
+    let out = Command::new(ldking())
+        .arg("show")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("ldking-root-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    p
+}
+
+fn walk(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    fn rec(p: &Path, out: &mut Vec<String>) {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            for e in rd.flatten() {
+                let path = e.path();
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    rec(&path, out);
+                } else {
+                    out.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    rec(root, &mut out);
+    out
+}
+
+#[test]
+fn pack_mirrors_closure_repairs_rpath_and_runs() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("pack");
+    let root = unique_dir("pack");
+    let manifest =
+        std::env::temp_dir().join(format!("ldking-manifest-{}.json", std::process::id()));
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    // closure mirrored under the root: binary, next-to-binary lib, libc, loader
+    let copied = walk(&root);
+    assert!(copied.iter().any(|p| p.ends_with("/main")), "{copied:?}");
+    assert!(
+        copied.iter().any(|p| p.ends_with("libadd3.so")),
+        "{copied:?}"
+    );
+    assert!(copied.iter().any(|p| p.contains("libc.so.6")), "{copied:?}");
+    assert!(copied.iter().any(|p| p.contains("ld-linux")), "{copied:?}");
+    // loader is reachable through its original absolute path
+    assert!(root.join("lib64/ld-linux-x86-64.so.2").is_file());
+
+    // rpath repair: broken build-time dirs dropped, $ORIGIN covers the lib
+    let main_dest = copied
+        .iter()
+        .find(|p| p.ends_with("/main"))
+        .unwrap()
+        .clone();
+    let s = show(Path::new(&main_dest));
+    assert!(s.contains("$ORIGIN"), "show:\n{s}");
+    assert!(!s.contains("original/path"), "show:\n{s}");
+
+    // functional: run the packed binary (host provides /lib64 loader;
+    // libadd3 resolves via the repaired $ORIGIN inside the tree)
+    let st = Command::new(&main_dest).status().unwrap();
+    assert_eq!(
+        st.code(),
+        Some(6),
+        "packed binary did not compute add3(1,2,3)"
+    );
+
+    // manifest exists and describes the copy
+    let m = std::fs::read_to_string(&manifest).unwrap();
+    assert!(m.contains("\"binaries\""));
+    assert!(m.contains("\"files\""));
+    assert!(m.contains("\"symlinks\""));
+    assert!(
+        m.contains("\"glibc_required\": \"2.") || m.contains("\"glibc_required\": null"),
+        "manifest:\n{m}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&manifest);
+}
+
+#[test]
+fn pack_fails_when_dependency_unresolvable() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    // main linked against a lib in another directory that no search rule covers
+    let fix = build_fixture("fail");
+    let other = unique_dir("other");
+    std::fs::create_dir_all(other.join("lib")).unwrap();
+    std::fs::rename(&fix.lib, other.join("lib/libadd3.so")).unwrap();
+    let root = unique_dir("fail");
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+    ]);
+    assert!(
+        !ok,
+        "pack must fail on unresolvable closure\nstdout:\n{out}"
+    );
+    assert!(
+        err.contains("verification failed") || err.contains("cannot resolve"),
+        "stderr:\n{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pack_exclude_skips_soname() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("excl");
+    let root = unique_dir("excl");
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--exclude",
+        "libc.so.6",
+        "--no-verify",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    let copied = walk(&root);
+    assert!(
+        !copied.iter().any(|p| p.contains("libc.so.6")),
+        "{copied:?}"
+    );
+    assert!(copied.iter().any(|p| p.ends_with("libadd3.so")));
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn patch_subcommand_rewrites_rpath() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("patch");
+    let patched = fix.dir.join("main.patched");
+
+    let out = Command::new(ldking())
+        .args([
+            "patch",
+            fix.main.to_str().unwrap(),
+            "--runpath",
+            "$ORIGIN",
+            "-o",
+            patched.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "patch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let s = show(&patched);
+    assert!(
+        s.contains("rpath:         $ORIGIN") || s.contains("runpath:       $ORIGIN"),
+        "show:\n{s}"
+    );
+
+    // original long value must be gone
+    let bytes = std::fs::read(&patched).unwrap();
+    let text = bytes.iter().map(|&b| b as char).collect::<String>();
+    assert!(!text.contains("/opt/some/very/long/original/path"));
+
+    // run the patched binary with LD_LIBRARY_PATH pointing at the lib
+    let st = Command::new(&patched)
+        .env("LD_LIBRARY_PATH", &fix.dir)
+        .status()
+        .unwrap();
+    assert_eq!(st.code(), Some(6));
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+}
+
+#[test]
+fn tree_walks_recursively() {
+    let bin = if Path::new("/bin/true").is_file() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    if !Path::new(bin).is_file() {
+        eprintln!("skipping: no /bin/true");
+        return;
+    }
+    let out = Command::new(ldking())
+        .arg("tree")
+        .arg(bin)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("libc.so.6"), "tree:\n{s}");
+    assert!(s.contains("ld-linux"), "tree:\n{s}");
+}
+
+#[test]
+fn pack_binary_via_symlink_preserves_structure() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("ln-bin");
+    // alias2 -> alias1 -> main
+    std::os::unix::fs::symlink("main", fix.dir.join("alias1")).unwrap();
+    std::os::unix::fs::symlink("alias1", fix.dir.join("alias2")).unwrap();
+    let root = unique_dir("ln-bin");
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.dir.join("alias2").to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--manifest",
+        std::env::temp_dir()
+            .join(format!("ln-bin-m-{}.json", std::process::id()))
+            .to_str()
+            .unwrap(),
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let copied = walk(&root);
+    // real file at the canonical path
+    let _main_dest = copied
+        .iter()
+        .find(|p| p.ends_with("/main"))
+        .unwrap()
+        .clone();
+    // every symlink of the chain is recreated
+    assert!(
+        copied.iter().any(|p| p.ends_with("/alias1")),
+        "alias1 missing: {copied:?}"
+    );
+    assert!(
+        copied.iter().any(|p| p.ends_with("/alias2")),
+        "alias2 missing: {copied:?}"
+    );
+    // links point at the resolved file
+    assert!(
+        root.join("tmp/")
+            .join(fix.dir.file_name().unwrap())
+            .join("alias2")
+            .is_file()
+    );
+    // execution through the alias path works: add3(1,2,3) = 6
+    let alias_dest = copied
+        .iter()
+        .find(|p| p.ends_with("/alias2"))
+        .unwrap()
+        .clone();
+    let st = Command::new(&alias_dest).status().unwrap();
+    assert_eq!(st.code(), Some(6));
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pack_file_symlink_copies_link_file_and_dependencies() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("ln-file");
+    std::os::unix::fs::symlink("libadd3.so", fix.dir.join("add3-link")).unwrap();
+    let root = unique_dir("ln-file");
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        if Path::new("/bin/true").is_file() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        },
+        "-o",
+        root.to_str().unwrap(),
+        "--file",
+        fix.dir.join("add3-link").to_str().unwrap(),
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let copied = walk(&root);
+    // the symlink itself
+    assert!(
+        copied.iter().any(|p| p.ends_with("/add3-link")),
+        "{copied:?}"
+    );
+    // the referenced real file
+    assert!(
+        copied.iter().any(|p| p.ends_with("/libadd3.so")),
+        "{copied:?}"
+    );
+    // and its dependencies: libc must be in the closure too
+    assert!(copied.iter().any(|p| p.contains("libc.so.6")), "{copied:?}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pack_file_symlink_with_dest_relinks_chain() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("ln-dest");
+    std::os::unix::fs::symlink("libadd3.so", fix.dir.join("add3-link")).unwrap();
+    let root = unique_dir("ln-dest");
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        if Path::new("/bin/true").is_file() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        },
+        "-o",
+        root.to_str().unwrap(),
+        "--file",
+        &format!(
+            "{}:/data/lib/libadd3.so",
+            fix.dir.join("add3-link").to_str().unwrap()
+        ),
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    // file lands at the explicit DEST
+    assert!(root.join("data/lib/libadd3.so").is_file());
+    // the chain link points at DEST (relative, resolves inside the tree)
+    let link_path = root
+        .join("tmp/")
+        .join(fix.dir.file_name().unwrap())
+        .join("add3-link");
+    let link = std::fs::read_link(&link_path).unwrap();
+    assert!(
+        !link.is_absolute(),
+        "link target must be relative: {link:?}"
+    );
+    let resolved = link_path.parent().unwrap().join(&link);
+    assert_eq!(
+        std::fs::canonicalize(&resolved).unwrap(),
+        std::fs::canonicalize(root.join("data/lib/libadd3.so")).unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pack_file_non_elf_is_plain_copy() {
+    let root = unique_dir("plain");
+    let conf = std::env::temp_dir().join(format!("ldking-conf-{}.txt", std::process::id()));
+    std::fs::write(&conf, "key=value\n").unwrap();
+
+    let (_out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        if Path::new("/bin/true").is_file() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        },
+        "-o",
+        root.to_str().unwrap(),
+        "--file",
+        conf.to_str().unwrap(),
+    ]);
+    assert!(ok, "pack must not fail on non-ELF files\nstderr:\n{err}");
+    let copied = walk(&root);
+    assert!(
+        copied
+            .iter()
+            .any(|p| p.ends_with(&format!("ldking-conf-{}.txt", std::process::id()))),
+        "{copied:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&conf);
+}
