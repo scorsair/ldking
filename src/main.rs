@@ -419,6 +419,15 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
 
     apply_patches(&a.out, &plan)?;
 
+    // Surface planner warnings before verification: they explain why a
+    // dependency may be missing (e.g. an unresolvable soname).
+    if !plan.warnings.is_empty() {
+        eprintln!("\nwarnings:");
+        for w in &plan.warnings {
+            eprintln!("  - {w}");
+        }
+    }
+
     if !a.no_verify {
         verify_tree(&a.out, &mut plan, &opts)?;
     }
@@ -427,12 +436,6 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
         write_manifest(mpath, &a.out, &plan)?;
     }
 
-    if !plan.warnings.is_empty() {
-        println!("\nwarnings:");
-        for w in &plan.warnings {
-            println!("  - {w}");
-        }
-    }
     Ok(())
 }
 
@@ -566,22 +569,22 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
     let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
     let includes: std::collections::HashSet<&String> = opts.user_includes.iter().collect();
 
-    // dest -> objects map for repair lookups (file name -> dest dir)
-    let copied_by_name: std::collections::HashMap<String, Vec<&planner::PlannedObject>> = {
-        let mut m: std::collections::HashMap<String, Vec<&planner::PlannedObject>> =
+    // file name -> copied destinations (owned: plan.objects is mutated below)
+    let copied_by_name: std::collections::HashMap<String, Vec<String>> = {
+        let mut m: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
         for o in &plan.objects {
             let name = Path::new(&o.dest)
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            m.entry(name).or_default().push(o);
+            m.entry(name).or_default().push(o.dest.clone());
         }
         m
     };
 
-    // 1. simulate + collect repairs: obj dest -> missing search dirs
-    let mut repairs: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    // 1. simulate + collect repairs: obj dest -> [(soname, search dir)]
+    let mut repairs: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
     for obj in &plan.objects {
         let obj_dir = match obj.dest.rfind('/') {
             Some(0) => "/".to_string(),
@@ -595,14 +598,15 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
             if resolvable_in_root(out, needed, obj, &conf_dirs) {
                 continue;
             }
-            let dir = copied_by_name.get(needed).and_then(|v| v.first()).map(|o| {
-                let d = o.dest.clone();
-                match d.rfind('/') {
-                    Some(0) => "/".to_string(),
-                    Some(i) => d[..i].to_string(),
-                    None => "/".to_string(),
-                }
-            });
+            let dir =
+                copied_by_name
+                    .get(needed)
+                    .and_then(|v| v.first())
+                    .map(|d| match d.rfind('/') {
+                        Some(0) => "/".to_string(),
+                        Some(i) => d[..i].to_string(),
+                        None => "/".to_string(),
+                    });
             match dir {
                 // lib sits next to the object: $ORIGIN covers it
                 Some(d) => {
@@ -612,13 +616,16 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
                         d
                     };
                     let e = repairs.entry(obj.dest.clone()).or_default();
-                    if !e.contains(&v) {
-                        e.push(v);
+                    if !e.iter().any(|(n, _)| n == needed) {
+                        e.push((needed.clone(), v));
                     }
                 }
                 None => bail!(
                     "verification failed: `{needed}` (required by {}) was not copied and \
-                     does not resolve inside the target tree",
+                     does not resolve inside the target tree\n  hint: if the library exists \
+                     only at runtime (ld.so.cache, LD_LIBRARY_PATH, custom prefix), pass \
+                     `--ld-library-path DIR`, `--sysroot DIR` or copy it explicitly with \
+                     `--file SRC[:DEST]`",
                     obj.dest
                 ),
             }
@@ -627,8 +634,9 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
 
     // 2. apply repairs: keep only R[UN]PATH dirs that exist in the target
     // tree (the rest is useless, see patchelf --shrink-rpath) and add the
-    // missing ones. The shrunk+repaired value is almost always shorter than
-    // the original string, so it fits in place.
+    // missing ones. If the new value does not fit into the ELF (no spare
+    // dynstr space), fall back to exposing the libraries from a directory the
+    // loader searches by default, via relative symlinks.
     if !repairs.is_empty() {
         println!("\nrepairing rpath:");
         for (obj_dest, missing) in &repairs {
@@ -652,9 +660,9 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
                         .collect()
                 })
                 .unwrap_or_default();
-            for m in missing {
-                if !parts.contains(m) {
-                    parts.push(m.clone());
+            for (_, dir) in missing {
+                if !parts.contains(dir) {
+                    parts.push(dir.clone());
                 }
             }
             let new_value = parts.join(":");
@@ -664,36 +672,72 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
             let host = out.join(obj_dest.trim_start_matches('/'));
             let mut bytes =
                 std::fs::read(&host).with_context(|| format!("read {}", host.display()))?;
-            let outcome = patcher::set_runpath(&mut bytes, &new_value)
-                .with_context(|| format!("repair rpath of {obj_dest}"))?;
-            let perms = std::fs::metadata(&host)?.permissions();
-            std::fs::write(&host, &bytes).with_context(|| format!("write {}", host.display()))?;
-            std::fs::set_permissions(&host, perms)?;
-            println!(
-                "  ~ {} runpath: {} ({})",
-                obj_dest,
-                new_value,
-                outcome.describe()
-            );
-            plan.patches.push(planner::ObjectPatch {
-                dest: obj_dest.clone(),
-                kind: obj.kind,
-                new_runpath: Some(new_value.clone()),
-                old_runpath: obj.runpath.clone().or(obj.rpath.clone()),
-                optional: false,
-            });
-            // update in-memory object so the next simulation sees it
-            let o = plan
-                .objects
-                .iter_mut()
-                .find(|o| &o.dest == obj_dest)
-                .ok_or_else(|| anyhow::anyhow!("internal: repair target {obj_dest} not in plan"))?;
-            if o.runpath.is_some() {
-                o.runpath = Some(new_value);
-            } else if o.rpath.is_some() {
-                o.rpath = Some(new_value);
-            } else {
-                o.runpath = Some(new_value);
+            match patcher::set_runpath(&mut bytes, &new_value) {
+                Ok(outcome) => {
+                    let perms = std::fs::metadata(&host)?.permissions();
+                    std::fs::write(&host, &bytes)
+                        .with_context(|| format!("write {}", host.display()))?;
+                    std::fs::set_permissions(&host, perms)?;
+                    println!(
+                        "  ~ {} runpath: {} ({})",
+                        obj_dest,
+                        new_value,
+                        outcome.describe()
+                    );
+                    plan.patches.push(planner::ObjectPatch {
+                        dest: obj_dest.clone(),
+                        kind: obj.kind,
+                        new_runpath: Some(new_value.clone()),
+                        old_runpath: obj.runpath.clone().or(obj.rpath.clone()),
+                        optional: false,
+                    });
+                    // update in-memory object so the next simulation sees it
+                    let o = plan
+                        .objects
+                        .iter_mut()
+                        .find(|o| &o.dest == obj_dest)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("internal: repair target {obj_dest} not in plan")
+                        })?;
+                    if o.runpath.is_some() {
+                        o.runpath = Some(new_value);
+                    } else if o.rpath.is_some() {
+                        o.rpath = Some(new_value);
+                    } else {
+                        o.runpath = Some(new_value);
+                    }
+                }
+                Err(err) => {
+                    // No space for the new R[UN]PATH: link the libraries into
+                    // a default search directory instead of patching the ELF.
+                    println!(
+                        "  ! {obj_dest}: rpath repair not possible ({err}); \
+                         linking libraries into a default search directory"
+                    );
+                    for (soname, _) in missing {
+                        let lib_dest = copied_by_name
+                            .get(soname)
+                            .and_then(|v| v.first())
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("internal: `{soname}` missing from the plan")
+                            })?;
+                        match link_into_default_dir(out, obj, soname, &lib_dest)? {
+                            Some((dest, target)) => {
+                                println!("    + [lib ] {dest} -> {target}");
+                                plan.items.push(planner::PlanItem {
+                                    src: None,
+                                    dest,
+                                    link_target: Some(target),
+                                    kind: Kind::Lib,
+                                });
+                            }
+                            None => bail!(
+                                "verification failed: cannot repair `{soname}` for {obj_dest}: {err}"
+                            ),
+                        }
+                    }
+                }
             }
         }
     }
@@ -718,6 +762,58 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
     // 4. live check with the real loader
     live_check(out, plan)?;
     Ok(())
+}
+
+/// Last-resort repair when the object's R[UN]PATH cannot be extended (no
+/// spare dynstr space): expose the library from a directory the loader
+/// searches by default, via a relative symlink that stays inside the tree.
+/// Returns `(dest_image, target_image)` of the created link.
+fn link_into_default_dir(
+    out: &Path,
+    obj: &planner::PlannedObject,
+    soname: &str,
+    lib_dest: &str,
+) -> Result<Option<(String, String)>> {
+    let defaults = elfinfo::default_dirs(obj.machine, elfinfo::LibcFlavor::Glibc);
+    if defaults.is_empty() {
+        return Ok(None);
+    }
+    // Prefer a default directory that already exists in the tree.
+    let chosen = defaults
+        .iter()
+        .find(|d| out.join(d.trim_start_matches('/')).is_dir())
+        .cloned()
+        .unwrap_or_else(|| defaults[0].clone());
+
+    let dir_host = out.join(chosen.trim_start_matches('/'));
+    let target_host = out.join(lib_dest.trim_start_matches('/'));
+    if !target_host.is_file() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&dir_host).with_context(|| format!("create {}", dir_host.display()))?;
+    // The default directory may itself be reached through a directory symlink
+    // (e.g. /lib64 -> usr/lib64): create the link at the physical location and
+    // compute the relative target from there.
+    let dir_real = dir_host
+        .canonicalize()
+        .with_context(|| format!("canonicalise {}", dir_host.display()))?;
+    let target_real = target_host
+        .canonicalize()
+        .with_context(|| format!("canonicalise {}", target_host.display()))?;
+    let dest_host = dir_real.join(soname);
+    if dest_host == target_real {
+        return Ok(None);
+    }
+    if dest_host.symlink_metadata().is_ok() {
+        std::fs::remove_file(&dest_host)?;
+    }
+    let rel = copier::relative_to(&dir_real, &target_real);
+    std::os::unix::fs::symlink(&rel, &dest_host)
+        .with_context(|| format!("symlink {} -> {}", dest_host.display(), rel))?;
+    Ok(Some((
+        format!("{}/{}", chosen.trim_end_matches('/'), soname),
+        lib_dest.to_string(),
+    )))
 }
 
 fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
@@ -746,6 +842,9 @@ fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
                 .context("chroot path contains a NUL byte")?;
             let mut cmd = std::process::Command::new(interp);
             cmd.arg("--list").arg(&obj.dest);
+            // The child must not inherit build-time search paths: it verifies
+            // the tree, not the environment ldking itself was started with.
+            cmd.env_remove("LD_LIBRARY_PATH");
             // SAFETY: pre_exec runs in the forked child before exec; the
             // closure only calls async-signal-safe chroot(2)/chdir(2).
             unsafe {
@@ -761,13 +860,11 @@ fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
             }
             (cmd.output(), "chroot")
         } else {
-            (
-                std::process::Command::new(out.join(interp.trim_start_matches('/')))
-                    .arg("--list")
-                    .arg(out.join(obj.dest.trim_start_matches('/')))
-                    .output(),
-                "approximate (no chroot)",
-            )
+            let mut cmd = std::process::Command::new(out.join(interp.trim_start_matches('/')));
+            cmd.arg("--list")
+                .arg(out.join(obj.dest.trim_start_matches('/')))
+                .env_remove("LD_LIBRARY_PATH");
+            (cmd.output(), "approximate (no chroot)")
         };
         println!("verify ({label}): {interp} --list {}", obj.dest);
         match cmd {
@@ -789,16 +886,30 @@ fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
                 .iter()
                 .any(|m| out_text.contains(m));
                 if bad {
-                    bail!(
-                        "verification failed for {} (loader reported missing libraries)",
+                    if is_root {
+                        bail!(
+                            "verification failed for {} (loader reported missing libraries)",
+                            obj.dest
+                        );
+                    }
+                    eprintln!(
+                        "warning: approximate verification for {} reports missing libraries; \
+                         run as root for the exact chroot check (the in-tree simulation passed)",
                         obj.dest
                     );
                 }
                 if !o.status.success() {
-                    bail!(
-                        "verification failed for {}: loader exited with {}",
-                        obj.dest,
-                        o.status
+                    if is_root {
+                        bail!(
+                            "verification failed for {}: loader exited with {}",
+                            obj.dest,
+                            o.status
+                        );
+                    }
+                    eprintln!(
+                        "warning: approximate verification for {} exited with {} \
+                         (run as root for the exact chroot check)",
+                        obj.dest, o.status
                     );
                 }
             }

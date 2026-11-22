@@ -3,10 +3,23 @@ use crate::ldconf::parse_ld_conf;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// One `ldconfig -p` line: `libfoo.so.1 (libc6,x86-64) => /path/libfoo.so.1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub soname: String,
+    /// ABI tag from the parentheses, e.g. `x86-64` (None for untagged lines).
+    pub abi: Option<String>,
+    pub path: String,
+}
+
 /// Search context replicating glibc/musl ld.so lookup rules, executed against
-/// a sysroot (the tree the image is built from). The ld.so cache is not
-/// parsed: it is derived data, the same set of paths comes from ld.so.conf +
-/// default dirs, which we scan directly.
+/// a sysroot (the tree the image is built from).
+///
+/// The binary `/etc/ld.so.cache` format is intentionally not parsed (it is an
+/// implementation detail and has changed between glibc releases). Instead the
+/// cache is queried through the stable text interface of `ldconfig -p`, which
+/// covers libraries reachable only via the cache (e.g. `/usr/local/lib64`
+/// paths registered by `ldconfig` after a `make install`).
 pub struct SearchContext {
     /// Canonical sysroot, e.g. `/`.
     pub sysroot: PathBuf,
@@ -14,6 +27,8 @@ pub struct SearchContext {
     pub ld_library_path: Vec<String>,
     /// Directories from ld.so.conf (image-space).
     pub conf_dirs: Vec<String>,
+    /// Entries reported by `ldconfig -p`.
+    pub ld_cache: Vec<CacheEntry>,
     /// Bundler heuristic: extra image-space dirs searched after all
     /// standard rules (e.g. the directory of the packed binary).
     pub extra_dirs: Vec<String>,
@@ -24,8 +39,7 @@ impl SearchContext {
         let sysroot = sysroot
             .canonicalize()
             .unwrap_or_else(|_| sysroot.to_path_buf());
-        let conf_dirs = parse_ld_conf(&sysroot.join("etc/ld.so.conf"), 0).unwrap_or_default();
-        let mut conf_dirs = conf_dirs;
+        let mut conf_dirs = parse_ld_conf(&sysroot.join("etc/ld.so.conf"), 0).unwrap_or_default();
         if let Ok(rd) = std::fs::read_dir(sysroot.join("etc/ld.so.conf.d")) {
             let mut files: Vec<_> = rd
                 .flatten()
@@ -43,7 +57,11 @@ impl SearchContext {
         let mut seen = HashSet::new();
         conf_dirs.retain(|d| seen.insert(d.clone()));
 
-        let llp = ld_library_path
+        // ld.so honours LD_LIBRARY_PATH; so do we unless the user overrides it.
+        let llp_source = ld_library_path
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("LD_LIBRARY_PATH").ok());
+        let llp = llp_source
             .map(|s| {
                 s.split([':', ';'])
                     .filter(|s| !s.is_empty())
@@ -52,10 +70,13 @@ impl SearchContext {
             })
             .unwrap_or_default();
 
+        let ld_cache = load_ldconfig_cache(&sysroot);
+
         Self {
             sysroot,
             ld_library_path: llp,
             conf_dirs,
+            ld_cache,
             extra_dirs: Vec::new(),
         }
     }
@@ -86,6 +107,29 @@ impl SearchContext {
     fn try_rpath(&self, rpath: &str, origin_dir: &str, name: &str) -> Option<PathBuf> {
         let dirs = expand_path_list(rpath, origin_dir);
         self.try_path_list(&dirs, name)
+    }
+
+    /// Look the soname up in the ld.so cache (`ldconfig -p`), filtering by the
+    /// requesting object's architecture when the cache tags the ABI.
+    fn try_cache(&self, name: &str, machine: u16) -> Option<PathBuf> {
+        let expected = abi_token(machine);
+        for e in &self.ld_cache {
+            if e.soname != name {
+                continue;
+            }
+            if let Some(abi) = &e.abi
+                && is_arch_token(abi)
+                && let Some(expected) = expected
+                && !abi.eq_ignore_ascii_case(expected)
+            {
+                continue;
+            }
+            let host = self.to_host(&e.path);
+            if std::fs::metadata(&host).is_ok_and(|m| m.is_file()) {
+                return Some(host);
+            }
+        }
+        None
     }
 
     /// Resolve one DT_NEEDED entry for requesting object `obj`.
@@ -138,7 +182,10 @@ impl SearchContext {
                 {
                     return Some((make_abs_image(&p, &self.sysroot), p));
                 }
-                // 4. ld.so.conf dirs, then compiled-in defaults
+                // 4. ld.so.cache, then ld.so.conf dirs, then defaults
+                if let Some(p) = self.try_cache(needed, obj.machine) {
+                    return Some((make_abs_image(&p, &self.sysroot), p));
+                }
                 if let Some(p) = self.try_path_list(&self.conf_dirs, needed) {
                     return Some((make_abs_image(&p, &self.sysroot), p));
                 }
@@ -173,6 +220,88 @@ impl SearchContext {
             }
         }
     }
+}
+
+/// Run `ldconfig -p` (or `-C <sysroot>/etc/ld.so.cache` for a custom sysroot)
+/// and parse its text output. Failures are not fatal: without a cache the
+/// resolver simply falls back to the file-based rules.
+fn load_ldconfig_cache(sysroot: &Path) -> Vec<CacheEntry> {
+    let is_live_root = sysroot == Path::new("/");
+    let output = if is_live_root {
+        std::process::Command::new("ldconfig").arg("-p").output()
+    } else {
+        let cache = sysroot.join("etc/ld.so.cache");
+        if !cache.is_file() {
+            return Vec::new();
+        }
+        std::process::Command::new("ldconfig")
+            .args(["-p", "-C"])
+            .arg(&cache)
+            .output()
+    };
+    match output {
+        Ok(o) if o.status.success() => parse_ldconfig_output(&String::from_utf8_lossy(&o.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse the output of `ldconfig -p`:
+///
+/// ```text
+/// 175 libs found in cache `/etc/ld.so.cache`
+///         libradcli.so.10 (libc6,x86-64) => /usr/local/lib64/libradcli.so.10
+/// ```
+pub fn parse_ldconfig_output(text: &str) -> Vec<CacheEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((left, path)) = line.split_once("=>") else {
+            continue;
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let left = left.trim();
+        let (soname, abi) = match left.split_once('(') {
+            Some((name, rest)) => {
+                let abi = rest.trim_end().trim_end_matches(')').to_string();
+                let abi = abi.rsplit(',').next().map(|s| s.trim().to_string());
+                (name.trim(), abi)
+            }
+            None => (left, None),
+        };
+        if soname.is_empty() {
+            continue;
+        }
+        out.push(CacheEntry {
+            soname: soname.to_string(),
+            abi,
+            path: make_abs(path),
+        });
+    }
+    out
+}
+
+/// `ldconfig -p` ABI token for an e_machine value (only the common ones; an
+/// unknown machine yields None, which disables ABI filtering).
+fn abi_token(machine: u16) -> Option<&'static str> {
+    match machine {
+        3 => Some("i386"),
+        62 => Some("x86-64"),
+        183 => Some("aarch64"),
+        40 => Some("arm"),
+        243 => Some("riscv64"),
+        _ => None,
+    }
+}
+
+/// Legacy cache entries are tagged just `(libc6)`; only actual architecture
+/// tokens must take part in ABI filtering.
+fn is_arch_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "x86-64" | "i386" | "aarch64" | "arm" | "riscv64" | "ppc64" | "ppc64le" | "s390x"
+    )
 }
 
 fn exec_is_same(e: &ElfInfo, obj: &ElfInfo) -> bool {
@@ -239,6 +368,51 @@ mod tests {
         assert_eq!(
             expand_path_list("/lib64:$LIB/x", "/x"),
             vec!["/lib64", "/lib64/x"]
+        );
+    }
+
+    #[test]
+    fn parse_ldconfig() {
+        let text = "\
+175 libs found in cache `/etc/ld.so.cache`
+\tlibradcli.so.10 (libc6,x86-64) => /usr/local/lib64/libradcli.so.10
+\tlibz.so.1 (libc6,x86-64) => /lib/x86_64-linux-gnu/libz.so.1
+\tlibc.so.6 (libc6) => /lib/x86_64-linux-gnu/libc.so.6
+\tgarbage line without arrow
+";
+        let entries = parse_ldconfig_output(text);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0],
+            CacheEntry {
+                soname: "libradcli.so.10".into(),
+                abi: Some("x86-64".into()),
+                path: "/usr/local/lib64/libradcli.so.10".into(),
+            }
+        );
+        assert_eq!(entries[2].soname, "libc.so.6");
+        assert_eq!(entries[2].abi.as_deref(), Some("libc6"));
+        assert_eq!(entries[2].path, "/lib/x86_64-linux-gnu/libc.so.6");
+        assert!(!is_arch_token("libc6"));
+        assert!(is_arch_token("x86-64"));
+    }
+
+    /// The live root cache is loaded through `ldconfig -p` when available.
+    #[test]
+    fn host_cache_is_loaded() {
+        let Ok(out) = std::process::Command::new("ldconfig").arg("-p").output() else {
+            eprintln!("skipping: no ldconfig");
+            return;
+        };
+        if !out.status.success() {
+            eprintln!("skipping: ldconfig -p failed");
+            return;
+        }
+        let ctx = SearchContext::new(Path::new("/"), None);
+        assert!(!ctx.ld_cache.is_empty(), "ldconfig cache should be parsed");
+        assert!(
+            ctx.ld_cache.iter().any(|e| e.soname == "libc.so.6"),
+            "libc.so.6 must be present in the cache"
         );
     }
 }

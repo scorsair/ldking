@@ -24,6 +24,10 @@ struct Fixture {
 /// Builds `libadd3.so` (shared lib) and `main` (exe) linked against it with a
 /// deliberately long, nonexistent RUNPATH to exercise relocation.
 fn build_fixture(tag: &str) -> Fixture {
+    build_fixture_rpath(tag, "/opt/some/very/long/original/path")
+}
+
+fn build_fixture_rpath(tag: &str, rpath: &str) -> Fixture {
     let dir = std::env::temp_dir().join(format!("ldking-test-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -55,7 +59,7 @@ fn build_fixture(tag: &str) -> Fixture {
         .arg("-L")
         .arg(&dir)
         .arg("-ladd3")
-        .args(["-Wl,-rpath,/opt/some/very/long/original/path"])
+        .arg(format!("-Wl,-rpath,{rpath}"))
         .status()
         .unwrap()
         .success();
@@ -580,4 +584,148 @@ fn rhel_layout_dir_symlinks_are_recreated() {
     let _ = std::fs::remove_dir_all(&fix.dir);
     let _ = std::fs::remove_dir_all(&sysroot);
     let _ = std::fs::remove_dir_all(&out);
+}
+
+/// ld.so honours LD_LIBRARY_PATH; ldking must do the same automatically.
+#[test]
+fn ld_library_path_env_is_honoured() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("env-ldlp");
+    let libdir = unique_dir("envlib");
+    std::fs::create_dir_all(&libdir).unwrap();
+    std::fs::rename(&fix.lib, libdir.join("libadd3.so")).unwrap();
+    let root = unique_dir("env-out");
+
+    // Without the env var the library is unreachable -> hard failure with hints.
+    let (stdout, stderr, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+    ]);
+    assert!(
+        !ok,
+        "pack must fail without LD_LIBRARY_PATH\nstdout:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("cannot resolve `libadd3.so`"),
+        "stderr:\n{stderr}"
+    );
+    assert!(stderr.contains("--ld-library-path"), "stderr:\n{stderr}");
+
+    // With LD_LIBRARY_PATH (like ld.so) the closure resolves.
+    let out = Command::new(ldking())
+        .args([
+            "pack",
+            "-b",
+            fix.main.to_str().unwrap(),
+            "-o",
+            root.to_str().unwrap(),
+        ])
+        .env("LD_LIBRARY_PATH", &libdir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pack with LD_LIBRARY_PATH failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let copied = walk(&root);
+    assert!(
+        copied.iter().any(|p| p.ends_with("libadd3.so")),
+        "{copied:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&libdir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// When the repaired R[UN]PATH does not fit into the ELF (no dynstr space),
+/// ldking must still produce a working tree: the library is exposed from a
+/// default search directory through a relative symlink.
+#[test]
+fn repair_falls_back_to_default_dir_symlink() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    // Short baked-in rpath so the repaired value cannot fit in place.
+    let fix = build_fixture_rpath("fallback", "/x");
+    let libdir = unique_dir("fallback-lib");
+    let deep = libdir.join("some/deep/library/directory");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::rename(&fix.lib, deep.join("libadd3.so")).unwrap();
+    let root = unique_dir("fallback-out");
+
+    let out = Command::new(ldking())
+        .args([
+            "pack",
+            "-b",
+            fix.main.to_str().unwrap(),
+            "-o",
+            root.to_str().unwrap(),
+        ])
+        .env("LD_LIBRARY_PATH", &deep)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "pack failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("linking libraries into a default search directory"),
+        "stdout:\n{stdout}"
+    );
+
+    // A link must exist in one of the loader's default directories and
+    // resolve to the mirrored library.
+    let defaults = [
+        "usr/lib/x86_64-linux-gnu",
+        "lib/x86_64-linux-gnu",
+        "usr/lib64",
+        "lib64",
+        "usr/lib",
+        "lib",
+    ];
+    let mut found = None;
+    for d in defaults {
+        let p = root.join(d).join("libadd3.so");
+        if p.symlink_metadata().is_ok() {
+            let resolved = std::fs::canonicalize(&p).unwrap();
+            assert!(
+                resolved.ends_with("libadd3.so"),
+                "link {} resolves to {}",
+                p.display(),
+                resolved.display()
+            );
+            found = Some(p);
+            break;
+        }
+    }
+    let _link = found.expect("no default-dir symlink was created");
+
+    // The ELF itself must stay untouched (the rpath repair did not fit).
+    let main_dest = root
+        .join("tmp")
+        .join(fix.dir.file_name().unwrap())
+        .join("main");
+    let shown = show(&main_dest);
+    assert!(
+        shown.contains("runpath:       /x") || shown.contains("rpath:         /x"),
+        "show:\n{shown}"
+    );
+    // Note: the authoritative runtime check is the chroot verification inside
+    // `pack` (executed when running as root, e.g. in the CI container job).
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&libdir);
+    let _ = std::fs::remove_dir_all(&root);
 }

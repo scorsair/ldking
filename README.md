@@ -32,9 +32,12 @@ ldd and copy". ldking solves the last-mile problem of minimal container images:
 - **Pure Rust ELF parsing** ([goblin](https://crates.io/crates/goblin)) instead of executing
   `ldd` — safe for untrusted binaries and architecture-independent.
 - **Loader-faithful resolution**: it reproduces the glibc/musl `ld.so` search order
-  (`DT_RPATH` → `LD_LIBRARY_PATH` → `DT_RUNPATH` → `ld.so.conf` → default dirs, with
-  `$ORIGIN` expansion) instead of relying on `/etc/ld.so.cache`, whose binary format is an
-  implementation detail that changed between glibc releases.
+  (`DT_RPATH` → `LD_LIBRARY_PATH` (also taken from the environment) → `DT_RUNPATH` →
+  `ld.so.cache` → `ld.so.conf` → default dirs, with `$ORIGIN` expansion). The cache is
+  queried through the stable `ldconfig -p` text interface instead of parsing the binary
+  cache file, whose format is an implementation detail that changed between glibc releases.
+  This finds libraries reachable only through the cache (e.g. `/usr/local/lib64` registered
+  by `ldconfig`).
 - **Verifiable contract**: after packing, ldking *simulates* the target-tree resolution for
   every copied object, repairs broken search rules, then runs the real loader
   (`chroot <out> <interp> --list <dest>`) — exit 0 means the tree is self-contained.
@@ -46,7 +49,9 @@ ldd and copy". ldking solves the last-mile problem of minimal container images:
 - **rpath repair**: during verification, `R[UN]PATH` directories that do not exist in the
   target tree are dropped (like `patchelf --shrink-rpath`) and missing directories are added
   (`$ORIGIN` when the library sits next to the object). All edits are in-place ELF surgery —
-  the file is never rebuilt.
+  the file is never rebuilt. When the repaired value cannot fit into the ELF (no spare
+  dynstr space), ldking falls back to exposing the library from a loader default directory
+  through a relative symlink, so the tree still works without touching the binary.
 - **`DF_1_ORIGIN` safety**: when a repaired `R[UN]PATH` uses `$ORIGIN`, ldking sets the
   `DF_1_ORIGIN` flag in `DT_FLAGS_1` so the token also expands in secure-execution mode
   (setuid transitions).
@@ -201,7 +206,8 @@ offending layer.
    object's `R[UN]PATH` and the missing directory is added (`$ORIGIN` when the library sits
    next to the object). All edits are in-place: strings are replaced when they fit or moved
    into unused `dynstr` space found via referenced-interval tracking; new dynamic entries
-   only use spare `DT_NULL` slots. If nothing fits, ldking exits non-zero with guidance.
+   only use spare `DT_NULL` slots. If nothing fits, the library is linked into a default
+   search directory of the tree instead (relative symlink), leaving the ELF untouched.
 3. **Re-simulation** — the repair loop repeats until everything resolves.
 4. **Live check** — the real loader runs inside the tree
    (`chroot <out> <interp> --list <dest>`, or an overlay approximation without root) and the
@@ -228,9 +234,11 @@ simulation is still enforced and a note is printed.
 
 - `dlopen`-ed plugins are invisible to static analysis — add them with `--file`.
 - Adding a *new* dynamic entry requires a spare `DT_NULL` slot; when absent, repairs fall
-  back to shrinking, and explicit `--set-runpath` may fail with rebuild guidance.
+  back to shrinking / default-dir symlinks, and explicit `--set-runpath` may fail with
+  rebuild guidance.
 - Patching supports little-endian ELF only (big-endian parsing works, patching refuses).
-- The non-root verification runs the loader with a host overlay and is approximate; run as
+- The non-root verification runs the loader with a host overlay and is approximate: it
+  emits a warning instead of failing (the in-tree simulation is still enforced). Run as
   root in Docker for the exact `chroot` check.
 
 ## Development

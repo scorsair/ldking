@@ -1,7 +1,7 @@
 use crate::planner::PlanItem;
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Materialise the plan into `root`. The directory may be missing or already
 /// contain files: packing is a deterministic, idempotent merge — only the
@@ -56,15 +56,42 @@ fn create_link(root: &Path, item: &PlanItem) -> Result<()> {
 
     // Rewrite absolute image-space targets as relative paths: the link then
     // always resolves inside the tree, regardless of host directory overlays
-    // (out is not a chroot).
-    let to = root.join(target.trim_start_matches('/'));
-    let rel = dest
-        .parent()
-        .map(|p| relative_to(p, &to))
-        .unwrap_or_else(|| target.clone());
+    // (out is not a chroot). The relative path must be computed from the
+    // *physical* parent directory, because `dest` may be reached through a
+    // directory symlink (e.g. /lib64 -> usr/lib64); the target may not exist
+    // yet (files are copied after links), so its path is resolved physically
+    // as far as it exists.
+    let physical_parent = parent.canonicalize().unwrap_or_else(|_| parent.clone());
+    let target_host = root.join(target.trim_start_matches('/'));
+    let physical_target = physical_path(&target_host);
+    let rel = relative_to(&physical_parent, &physical_target);
     std::os::unix::fs::symlink(&rel, &dest)
         .with_context(|| format!("symlink {} -> {}", dest.display(), rel))?;
     Ok(())
+}
+
+/// Resolve `path` physically as far as it exists (deepest existing ancestor is
+/// canonicalised, the remaining components are appended lexically). Used to
+/// compute correct relative symlink targets for files that are not copied yet.
+pub(crate) fn physical_path(path: &Path) -> PathBuf {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(real) = cur.canonicalize() {
+            let mut p = real;
+            for comp in suffix.iter().rev() {
+                p.push(comp);
+            }
+            return p;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name.to_os_string());
+                cur = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 fn create_file(root: &Path, item: &PlanItem) -> Result<()> {
@@ -93,7 +120,7 @@ fn create_file(root: &Path, item: &PlanItem) -> Result<()> {
 
 /// Relative path from `from_dir` to `to` (both absolute), e.g.
 /// (`/out/lib64`, `/out/usr/lib/x.so`) -> `../usr/lib/x.so`.
-fn relative_to(from_dir: &Path, to: &Path) -> String {
+pub(crate) fn relative_to(from_dir: &Path, to: &Path) -> String {
     use std::path::Component;
     let fc: Vec<Component> = from_dir.components().collect();
     let tc: Vec<Component> = to.components().collect();
