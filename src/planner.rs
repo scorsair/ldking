@@ -293,11 +293,19 @@ pub fn build_plan(
 
 /// Record symlink-chain items from `cand_image` (image path as addressed by
 /// the search rule or the user-specified alias) down to the real file; the
-/// real file itself is copied by the caller at `target_dest`. Every chain
-/// link is rewritten to point at `target_dest` (the canonical absolute image
-/// path, or an explicit --file DEST): relative targets through indirect
-/// symlinks (e.g. merged-usr `/lib`) would not resolve inside the mirrored
-/// tree, while the referenced file always exists at `target_dest`.
+/// real file itself is copied by the caller at `target_dest`.
+///
+/// Two phases are needed because distributions disagree on the layout:
+///
+/// * **Directory symlinks** (`/lib64 -> usr/lib64`, `/lib -> usr/lib` on
+///   RHEL/Oracle Linux/Fedora, also Debian merged-usr) are canonicalised
+///   component by component and recreated as directory links pointing at the
+///   canonical image directory. Without this a PT_INTERP such as
+///   `/lib64/ld-linux-x86-64.so.2` would have no path in the assembled tree.
+/// * **File symlinks** (soname aliases) are recreated with their target
+///   rewritten to `target_dest` (the canonical image path of the real file,
+///   or an explicit `--file DEST`): relative targets through indirect
+///   symlinks would not resolve inside the mirrored tree.
 fn enqueue_chain(
     ctx: &SearchContext,
     cand_image: &str,
@@ -310,7 +318,50 @@ fn enqueue_chain(
         .with_context(|| format!("canonicalise {}", host_cand.display()))?;
     let real_image = image_of(&real, &ctx.sysroot)?;
 
-    let mut cur = cand_image.to_string();
+    let split = match cand_image.rfind('/') {
+        Some(0) => ("/".to_string(), &cand_image[1..]),
+        Some(i) => (cand_image[..i].to_string(), &cand_image[i + 1..]),
+        None => ("/".to_string(), cand_image),
+    };
+    let (dir_part, base_name) = split;
+
+    // Phase A: walk the directory prefix component by component, recreating
+    // every directory symlink at its original path.
+    let mut resolved_dir = String::from("/");
+    for comp in dir_part.split('/') {
+        if comp.is_empty() {
+            continue;
+        }
+        let cur = if resolved_dir == "/" {
+            format!("/{comp}")
+        } else {
+            format!("{resolved_dir}/{comp}")
+        };
+        let host_cur = ctx.to_host(&cur);
+        match std::fs::read_link(&host_cur) {
+            Ok(_) => {
+                let dir_real = host_cur
+                    .canonicalize()
+                    .with_context(|| format!("canonicalise {}", host_cur.display()))?;
+                let dir_real_image = image_of(&dir_real, &ctx.sysroot)?;
+                items.push(PlanItem {
+                    src: None,
+                    dest: cur.clone(),
+                    link_target: Some(dir_real_image.clone()),
+                    kind: Kind::Lib,
+                });
+                resolved_dir = dir_real_image;
+            }
+            Err(_) => resolved_dir = cur,
+        }
+    }
+
+    // Phase B: follow the file-level symlink chain down to the real file.
+    let mut cur = if resolved_dir == "/" {
+        format!("/{base_name}")
+    } else {
+        format!("{resolved_dir}/{base_name}")
+    };
     let mut guard = 0;
     while cur != real_image {
         guard += 1;

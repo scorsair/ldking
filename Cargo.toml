@@ -2,9 +2,10 @@
 name = "ldking"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Copy an ELF binary with its full dependency closure and repair rpath — built for distroless containers"
 license = "MIT"
-repository = "https://github.com/ldking/ldking"
+repository = "https://github.com/scorsair/ldking"
 keywords = ["elf", "docker", "distroless", "ldd", "container"]
 categories = ["command-line-utilities", "development-tools"]
 

@@ -498,3 +498,86 @@ fn pack_file_non_elf_is_plain_copy() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_file(&conf);
 }
+
+/// RHEL/Oracle Linux layout: libraries live in `/usr/lib64` and `/lib64` is a
+/// *directory* symlink to it. PT_INTERP `/lib64/ld-linux-x86-64.so.2` must
+/// still resolve inside the assembled tree, so the directory symlink has to be
+/// recreated (regression test for the Oracle Linux 9 build).
+#[test]
+fn rhel_layout_dir_symlinks_are_recreated() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("rhel");
+    let sysroot = unique_dir("rhel-sysroot");
+    let out = unique_dir("rhel-out");
+
+    std::fs::create_dir_all(sysroot.join("usr/lib64")).unwrap();
+    std::fs::create_dir_all(sysroot.join("usr/lib")).unwrap();
+    std::fs::create_dir_all(sysroot.join("tmp/fix")).unwrap();
+
+    // Locate the host loader exactly as recorded in PT_INTERP.
+    let interp_real = std::fs::canonicalize("/lib64/ld-linux-x86-64.so.2")
+        .or_else(|_| std::fs::canonicalize("/lib/ld-linux-x86-64.so.2"))
+        .expect("cannot locate the host dynamic loader");
+    let libc_real = [
+        "/usr/lib/x86_64-linux-gnu/libc.so.6",
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "/lib64/libc.so.6",
+        "/usr/lib64/libc.so.6",
+    ]
+    .iter()
+    .map(Path::new)
+    .find(|p| p.is_file())
+    .expect("cannot locate the host libc");
+    for dir in ["usr/lib64", "usr/lib"] {
+        std::fs::copy(&interp_real, sysroot.join(dir).join("ld-linux-x86-64.so.2")).unwrap();
+        std::fs::copy(libc_real, sysroot.join(dir).join("libc.so.6")).unwrap();
+    }
+    std::fs::copy(&fix.lib, sysroot.join("tmp/fix/libadd3.so")).unwrap();
+    std::fs::copy(&fix.main, sysroot.join("tmp/fix/main")).unwrap();
+    // RHEL-style merged usr: /lib64 and /lib are directory symlinks.
+    std::os::unix::fs::symlink("usr/lib64", sysroot.join("lib64")).unwrap();
+    std::os::unix::fs::symlink("usr/lib", sysroot.join("lib")).unwrap();
+
+    let (stdout, stderr, ok) = pack_out(&[
+        "pack",
+        "-b",
+        sysroot.join("tmp/fix/main").to_str().unwrap(),
+        "--sysroot",
+        sysroot.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // The loader path must exist in the tree: /lib64 is a directory symlink.
+    let lib64 = out.join("lib64");
+    assert!(
+        lib64.symlink_metadata().unwrap().file_type().is_symlink(),
+        "/lib64 must be recreated as a symlink"
+    );
+    assert_eq!(
+        std::fs::read_link(&lib64).unwrap().to_string_lossy(),
+        "usr/lib64"
+    );
+    assert!(out.join("usr/lib64/ld-linux-x86-64.so.2").is_file());
+    assert!(out.join("usr/lib64/libc.so.6").is_file());
+
+    // Functional: the packed binary starts (host loader, $ORIGIN lib).
+    let st = Command::new(out.join("tmp/fix/main")).status().unwrap();
+    assert_eq!(st.code(), Some(6));
+    // And the tree's own loader resolves the closure.
+    let listing = Command::new(out.join("lib64/ld-linux-x86-64.so.2"))
+        .arg("--list")
+        .arg(out.join("tmp/fix/main"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&listing.stdout);
+    assert!(text.contains("libadd3.so"), "loader listing:\n{text}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&sysroot);
+    let _ = std::fs::remove_dir_all(&out);
+}

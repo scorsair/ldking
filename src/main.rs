@@ -630,7 +630,11 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
     if !repairs.is_empty() {
         println!("\nrepairing rpath:");
         for (obj_dest, missing) in &repairs {
-            let obj = plan.objects.iter().find(|o| &o.dest == obj_dest).unwrap();
+            let obj = plan
+                .objects
+                .iter()
+                .find(|o| &o.dest == obj_dest)
+                .ok_or_else(|| anyhow::anyhow!("internal: repair target {obj_dest} not in plan"))?;
             let existing = obj.runpath.as_ref().or(obj.rpath.as_ref());
             let mut parts: Vec<String> = existing
                 .map(|e| {
@@ -681,7 +685,7 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
                 .objects
                 .iter_mut()
                 .find(|o| &o.dest == obj_dest)
-                .unwrap();
+                .ok_or_else(|| anyhow::anyhow!("internal: repair target {obj_dest} not in plan"))?;
             if o.runpath.is_some() {
                 o.runpath = Some(new_value);
             } else if o.rpath.is_some() {

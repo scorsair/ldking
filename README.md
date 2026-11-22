@@ -2,8 +2,8 @@
 
 [![Crates.io](https://img.shields.io/crates/v/ldking.svg)](https://crates.io/crates/ldking)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
-[![Build](https://github.com/ldking/ldking/actions/workflows/ci.yml/badge.svg)](https://github.com/ldking/ldking/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![Build](https://github.com/scorsair/ldking/actions/workflows/ci.yml/badge.svg)](https://github.com/scorsair/ldking/actions/workflows/ci.yml)
 
 **ldking** copies an ELF binary together with its *full dependency closure* into a target
 directory — [lddtree](https://wiki.gentoo.org/wiki/Hardened/PaX_Utilities)-style — and repairs
@@ -70,7 +70,7 @@ cargo install ldking
 Or build from source:
 
 ```sh
-git clone https://github.com/ldking/ldking
+git clone https://github.com/scorsair/ldking
 cd ldking
 cargo build --release
 # target/release/ldking (~1.1 MiB, LTO, stripped)
@@ -225,6 +225,25 @@ cargo test          # unit + integration tests (fixtures are compiled with cc wh
 cargo clippy --all-targets
 cargo build --release
 ```
+
+MSRV is **1.88** (edition 2024 + let-chains), enforced by the CI `msrv` job.
+
+### Building on Oracle Linux 9 / RHEL 9
+
+Oracle Linux 9 ships Rust 1.97 in AppStream and glibc 2.34:
+
+```sh
+dnf install -y rust cargo gcc
+cargo build --release --locked
+cargo test --release --locked
+```
+
+The produced binary links against the distribution glibc (2.34), so build `ldking`
+in the same (or an older) base image as the one you will run it in. Distributions
+with a merged-usr layout (RHEL/Oracle Linux/Fedora, Debian 12+) are fully
+supported: `/lib64`, `/lib` and `/bin` directory symlinks are recreated in the
+packed tree, so `PT_INTERP` paths such as `/lib64/ld-linux-x86-64.so.2` resolve.
+A CI job builds and tests in `oraclelinux:9` on every change.
 
 ## License
 

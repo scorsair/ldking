@@ -39,3 +39,32 @@ jobs:
           ./target/release/ldking --version
           ./target/release/ldking pack -b /bin/true -o /tmp/smoke
           test -x /tmp/smoke/usr/bin/gnutrue -o -x /tmp/smoke/usr/bin/true
+
+  msrv:
+    name: MSRV (1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and test on the minimum supported Rust
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+
+  oraclelinux9:
+    name: Oracle Linux 9 (RHEL-style layout)
+    runs-on: ubuntu-latest
+    container: oraclelinux:9
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: dnf install -y rust cargo gcc git
+
+      - name: Build and test
+        run: |
+          rustc --version
+          cargo build --release --locked
+          cargo test --release --locked
+          ./target/release/ldking --version

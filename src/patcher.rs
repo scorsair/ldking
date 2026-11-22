@@ -23,6 +23,24 @@ const DF_1_ORIGIN: u64 = 0x80;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 
+/// Bounds-checked little-endian reads: malformed ELF input must produce an
+/// error, never a panic.
+fn le_u32(bytes: &[u8], off: usize) -> Result<u32> {
+    bytes
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| anyhow!("truncated ELF at offset {off:#x}"))
+}
+
+fn le_u64(bytes: &[u8], off: usize) -> Result<u64> {
+    bytes
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| anyhow!("truncated ELF at offset {off:#x}"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunpathPatch {
     Unchanged,
@@ -129,6 +147,9 @@ fn build_plan(bytes: &[u8]) -> Result<DynPlan> {
 
     let entry_sz = if class == ELFCLASS64 { 16 } else { 8 };
     let n_entries = (dyn_ph.p_filesz as usize) / entry_sz;
+    if dyn_off.saturating_add(dyn_ph.p_filesz as usize) > bytes.len() {
+        bail!("PT_DYNAMIC range is outside the file bounds");
+    }
     let mut entries = Vec::with_capacity(n_entries);
     let mut first_null: Option<usize> = None;
     let mut null_count = 0usize;
@@ -138,13 +159,9 @@ fn build_plan(bytes: &[u8]) -> Result<DynPlan> {
     for i in 0..n_entries {
         let off = dyn_off + i * entry_sz;
         let (tag, val) = if class == ELFCLASS64 {
-            let tag = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-            let val = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
-            (tag, val)
+            (le_u64(bytes, off)?, le_u64(bytes, off + 8)?)
         } else {
-            let tag = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u64;
-            let val = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as u64;
-            (tag, val)
+            (le_u32(bytes, off)? as u64, le_u32(bytes, off + 4)? as u64)
         };
         if tag == DT_NULL {
             if first_null.is_none() {
