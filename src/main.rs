@@ -1,3 +1,4 @@
+mod brace;
 mod copier;
 mod elfinfo;
 mod ldconf;
@@ -63,8 +64,9 @@ enum Command {
     /// directory, mirroring absolute paths. Verifies that every dependency
     /// resolves inside the assembled tree and exits non-zero on failure.
     Pack {
-        /// Binary(ies) to pack; repeat the flag for several
-        #[arg(short = 'b', long = "binary", required = true)]
+        /// Binary(ies) to pack: repeat the flag, list several values after one
+        /// flag, or use braces (`--binary /usr/bin/{bash,less}`)
+        #[arg(short = 'b', long = "binary", required = true, num_args = 1.., value_name = "PATH")]
         binaries: Vec<PathBuf>,
         /// Target directory (becomes an image root: contains usr/, lib/, ...)
         #[arg(short = 'o', long = "out", alias = "root")]
@@ -84,8 +86,9 @@ enum Command {
         #[arg(long, value_name = "VALUE")]
         set_runpath: Option<String>,
         /// Extra files: SRC or SRC:DEST (image path); symlink aliases are
-        /// preserved and ELF dependencies are closed
-        #[arg(long = "file", value_name = "SRC[:DEST]")]
+        /// preserved and ELF dependencies are closed. Several values and
+        /// braces (`--file /opt/app/{a.so,b.so}`) are accepted
+        #[arg(long = "file", value_name = "SRC[:DEST]", num_args = 1..)]
         files: Vec<String>,
         /// Write a JSON manifest of the operation
         #[arg(long, value_name = "PATH")]
@@ -137,21 +140,66 @@ fn run(cli: Cli) -> Result<()> {
             no_verify,
             no_find_fallback,
             dry_run,
-        } => cmd_pack(PackArgs {
-            binaries,
-            out,
-            sysroot,
-            ld_library_path,
-            exclude,
-            include,
-            set_runpath,
-            files,
-            manifest,
-            no_verify,
-            no_find_fallback,
-            dry_run,
-        }),
+        } => {
+            // Expand brace expressions here: `RUN` uses /bin/sh, which does not
+            // perform brace expansion. Arguments already expanded by bash
+            // contain no braces and pass through unchanged.
+            let binaries = expand_path_args(&binaries, "--binary")?;
+            let files = expand_string_args(&files, "--file")?;
+            cmd_pack(PackArgs {
+                binaries,
+                out,
+                sysroot,
+                ld_library_path,
+                exclude,
+                include,
+                set_runpath,
+                files,
+                manifest,
+                no_verify,
+                no_find_fallback,
+                dry_run,
+            })
+        }
     }
+}
+
+fn expand_path_args(args: &[PathBuf], flag: &str) -> Result<Vec<PathBuf>> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for arg in args {
+        match arg.to_str() {
+            Some(s) if s.contains('{') => {
+                for e in brace::expand(s).with_context(|| format!("expand {flag} value {s}"))? {
+                    out.push(PathBuf::from(e));
+                }
+            }
+            _ => out.push(arg.clone()),
+        }
+    }
+    dedup_preserving_order(&mut out);
+    Ok(out)
+}
+
+fn expand_string_args(args: &[String], flag: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for arg in args {
+        if arg.contains('{') {
+            for e in brace::expand(arg).with_context(|| format!("expand {flag} value {arg}"))? {
+                out.push(e);
+            }
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    dedup_preserving_order(&mut out);
+    Ok(out)
+}
+
+/// Drop repeated values (e.g. overlapping brace expressions such as
+/// `/usr/bin/{bash,less}` and `/usr/bin/{less,env}`) while keeping the order.
+fn dedup_preserving_order<T: Clone + std::hash::Hash + Eq>(values: &mut Vec<T>) {
+    let mut seen = std::collections::HashSet::new();
+    values.retain(|v| seen.insert(v.clone()));
 }
 
 fn image_of_canonical(real: &Path, sysroot: &Path) -> Result<String> {

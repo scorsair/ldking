@@ -102,7 +102,7 @@ artifact) whenever the binary must run on a different distribution.
 ## Usage
 
 ```
-ldking pack -b BIN [-b BIN2] -o DIR [OPTIONS]
+ldking pack -b BIN [BIN...] -o DIR [OPTIONS]
 ldking tree|show|patch ...
 ```
 
@@ -112,16 +112,28 @@ ldking tree|show|patch ...
 ldking pack -b /usr/local/bin/mytool -o /out
 ```
 
+Several binaries can be packed in one run, either as repeated flags, as values
+after a single flag, or with brace expressions. Brace expansion is performed by
+ldking itself because `RUN` executes commands through `/bin/sh`, which does not
+expand braces:
+
+```sh
+ldking pack -b /usr/bin/bash -b /usr/bin/less -o /out
+ldking pack -b /usr/bin/bash /usr/bin/less -o /out
+ldking pack -b /usr/bin/{bash,less,env,logger,sed} -o /out
+ldking pack -b /usr/lib/foo/{libfoo,libbar}.so.1 -o /out
+```
+
 | Option | Description |
 |--------|-------------|
-| `-b, --binary <PATH>` | Binary to pack; repeat for several |
+| `-b, --binary <PATH>...` | Binaries to pack; repeat the flag, list several values, or use braces |
 | `-o, --out <DIR>` | Target directory (becomes an image root) |
 | `--sysroot <DIR>` | Resolve dependencies against this tree instead of `/` |
 | `--ld-library-path <DIRS>` | Extra search dirs, like `LD_LIBRARY_PATH` |
 | `--exclude <SONAME>` | Never copy a library with this soname |
 | `--include <SONAME>` | Force-copy despite `--exclude` |
 | `--set-runpath <VALUE>` | Explicit `RUNPATH` override on every packed binary |
-| `--file SRC[:DEST]` | Extra file/plugin; ELF dependencies are closed |
+| `--file SRC[:DEST]...` | Extra file/plugin; ELF dependencies are closed. Several values and braces are accepted |
 | `--manifest <PATH>` | Write a JSON manifest |
 | `--no-verify` | Skip the final verification |
 | `--no-find-fallback` | Disable the last-resort whole-tree soname search |

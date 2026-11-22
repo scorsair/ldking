@@ -909,3 +909,66 @@ stderr:
     let _ = std::fs::remove_dir_all(&sysroot);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `RUN` goes through /bin/sh, which does not expand braces; ldking must do it
+/// itself: `--binary /path/{main,main2}` packs both.
+#[test]
+fn pack_expands_braces_in_binary_list() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("braces");
+    let second = fix.dir.join("main2");
+    std::fs::copy(&fix.main, &second).unwrap();
+    let root = unique_dir("braces-out");
+    let braced = format!("{}/{{main,main2}}", fix.dir.display());
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        &braced,
+        "-o",
+        root.to_str().unwrap(),
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let copied = walk(&root);
+    assert!(copied.iter().any(|p| p.ends_with("/main")), "{copied:?}");
+    assert!(copied.iter().any(|p| p.ends_with("/main2")), "{copied:?}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Several values may follow a single flag: `-b main main2 -o DIR`.
+#[test]
+fn pack_accepts_multiple_binary_values() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("multibin");
+    let second = fix.dir.join("main2");
+    std::fs::copy(&fix.main, &second).unwrap();
+    let root = unique_dir("multibin-out");
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        second.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let copied = walk(&root);
+    assert!(copied.iter().any(|p| p.ends_with("/main")), "{copied:?}");
+    assert!(copied.iter().any(|p| p.ends_with("/main2")), "{copied:?}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
