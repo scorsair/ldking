@@ -201,6 +201,7 @@ fn pack_fails_when_dependency_unresolvable() {
         fix.main.to_str().unwrap(),
         "-o",
         root.to_str().unwrap(),
+        "--no-find-fallback",
     ]);
     assert!(
         !ok,
@@ -599,13 +600,15 @@ fn ld_library_path_env_is_honoured() {
     std::fs::rename(&fix.lib, libdir.join("libadd3.so")).unwrap();
     let root = unique_dir("env-out");
 
-    // Without the env var the library is unreachable -> hard failure with hints.
+    // Without the env var and without the last-resort search the library is
+    // unreachable -> hard failure with hints.
     let (stdout, stderr, ok) = pack_out(&[
         "pack",
         "-b",
         fix.main.to_str().unwrap(),
         "-o",
         root.to_str().unwrap(),
+        "--no-find-fallback",
     ]);
     assert!(
         !ok,
@@ -727,5 +730,182 @@ fn repair_falls_back_to_default_dir_symlink() {
 
     let _ = std::fs::remove_dir_all(&fix.dir);
     let _ = std::fs::remove_dir_all(&libdir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Sonames are normally symlinks (libfoo.so.1 -> libfoo.so.1.2.3); repair
+/// lookups must work by the soname, not only by the real file name.
+#[test]
+fn soname_symlink_is_repaired() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ldking-test-soname-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.c"),
+        "int add3(int a, int b, int c) { return a + b + c; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.c"),
+        "extern int add3(int, int, int);\nint main(void) { return add3(1, 2, 3); }\n",
+    )
+    .unwrap();
+    // versioned library with a distinct soname
+    let real = dir.join("libadd3.so.1.0.0");
+    assert!(
+        Command::new("cc")
+            .args(["-shared", "-fPIC", "-Wl,-soname,libadd3.so.1", "-o"])
+            .arg(&real)
+            .arg(dir.join("lib.c"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::os::unix::fs::symlink("libadd3.so.1.0.0", dir.join("libadd3.so.1")).unwrap();
+    let main = dir.join("main");
+    assert!(
+        Command::new("cc")
+            .arg("-o")
+            .arg(&main)
+            .arg(dir.join("main.c"))
+            .args(["-L"])
+            .arg(&dir)
+            .args(["-l:libadd3.so.1", "-Wl,-rpath,/nonexistent"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Move the library to a deep custom prefix: no rpath/cache/conf sees it.
+    let libdir =
+        std::env::temp_dir().join(format!("ldking-test-soname-lib-{}", std::process::id()));
+    let deep = libdir.join("opt/some/deep/prefix/lib");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::rename(&real, deep.join("libadd3.so.1.0.0")).unwrap();
+    std::os::unix::fs::symlink("libadd3.so.1.0.0", deep.join("libadd3.so.1")).unwrap();
+    let root = unique_dir("soname-out");
+
+    let out = Command::new(ldking())
+        .args([
+            "pack",
+            "-b",
+            main.to_str().unwrap(),
+            "-o",
+            root.to_str().unwrap(),
+        ])
+        .env("LD_LIBRARY_PATH", &deep)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "pack failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // both the soname symlink and the real file are copied
+    let copied = walk(&root);
+    assert!(
+        copied.iter().any(|p| p.ends_with("libadd3.so.1")),
+        "{copied:?}"
+    );
+    assert!(
+        copied.iter().any(|p| p.ends_with("libadd3.so.1.0.0")),
+        "{copied:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&libdir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Last-resort filesystem search: a library no ld.so rule can see is still
+/// found, with a warning; disabling the fallback makes pack fail.
+#[test]
+fn deep_search_fallback_finds_unlisted_library() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    // Isolated sysroot so the deep search is deterministic (it walks only the
+    // sysroot, never the host filesystem / other tests).
+    let fix = build_fixture("deep");
+    let sysroot = unique_dir("deep-sysroot");
+    std::fs::create_dir_all(sysroot.join("usr/lib64")).unwrap();
+    std::fs::create_dir_all(sysroot.join("usr/lib")).unwrap();
+    std::fs::create_dir_all(sysroot.join("tmp/fix")).unwrap();
+    std::fs::create_dir_all(sysroot.join("opt/vendor/app/lib64")).unwrap();
+
+    let interp_real = std::fs::canonicalize("/lib64/ld-linux-x86-64.so.2")
+        .or_else(|_| std::fs::canonicalize("/lib/ld-linux-x86-64.so.2"))
+        .expect("cannot locate the host dynamic loader");
+    let libc_real = [
+        "/usr/lib/x86_64-linux-gnu/libc.so.6",
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "/lib64/libc.so.6",
+        "/usr/lib64/libc.so.6",
+    ]
+    .iter()
+    .map(Path::new)
+    .find(|p| p.is_file())
+    .expect("cannot locate the host libc");
+    for d in ["usr/lib64", "usr/lib"] {
+        std::fs::copy(&interp_real, sysroot.join(d).join("ld-linux-x86-64.so.2")).unwrap();
+        std::fs::copy(libc_real, sysroot.join(d).join("libc.so.6")).unwrap();
+    }
+    std::fs::copy(&fix.main, sysroot.join("tmp/fix/main")).unwrap();
+    std::fs::copy(&fix.lib, sysroot.join("opt/vendor/app/lib64/libadd3.so")).unwrap();
+    std::os::unix::fs::symlink("usr/lib64", sysroot.join("lib64")).unwrap();
+    std::os::unix::fs::symlink("usr/lib", sysroot.join("lib")).unwrap();
+
+    let root = unique_dir("deep-out");
+    let main_path = sysroot.join("tmp/fix/main");
+    let base = [
+        "pack",
+        "-b",
+        main_path.to_str().unwrap(),
+        "--sysroot",
+        sysroot.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+    ];
+
+    // strict mode: must fail
+    let mut strict = base.to_vec();
+    strict.push("--no-find-fallback");
+    let (_, stderr, ok) = pack_out(&strict);
+    assert!(!ok, "strict mode must not find the library");
+    assert!(
+        stderr.contains("cannot resolve `libadd3.so`"),
+        "stderr:
+{stderr}"
+    );
+
+    // default mode: deep search finds and mirrors it
+    let (stdout, stderr, ok) = pack_out(&base);
+    assert!(
+        ok,
+        "deep search failed
+stdout:
+{stdout}
+stderr:
+{stderr}"
+    );
+    assert!(
+        stderr.contains("deep filesystem search"),
+        "expected a deep-search warning, stderr:
+{stderr}"
+    );
+    let copied = walk(&root);
+    let lib = copied
+        .iter()
+        .find(|p| p.ends_with("opt/vendor/app/lib64/libadd3.so"))
+        .expect("library must be mirrored at its original path");
+    assert!(std::path::Path::new(lib).is_file());
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&sysroot);
     let _ = std::fs::remove_dir_all(&root);
 }

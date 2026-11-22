@@ -37,7 +37,10 @@ ldd and copy". ldking solves the last-mile problem of minimal container images:
   queried through the stable `ldconfig -p` text interface instead of parsing the binary
   cache file, whose format is an implementation detail that changed between glibc releases.
   This finds libraries reachable only through the cache (e.g. `/usr/local/lib64` registered
-  by `ldconfig`).
+  by `ldconfig`). As a last resort, a bounded whole-tree search finds a soname that no
+  loader rule can see (custom prefixes, stale caches); candidates are validated by ELF
+  machine and `DT_SONAME`, picked in a deterministic preference order and reported as a
+  warning.
 - **Verifiable contract**: after packing, ldking *simulates* the target-tree resolution for
   every copied object, repairs broken search rules, then runs the real loader
   (`chroot <out> <interp> --list <dest>`) — exit 0 means the tree is self-contained.
@@ -121,6 +124,7 @@ ldking pack -b /usr/local/bin/mytool -o /out
 | `--file SRC[:DEST]` | Extra file/plugin; ELF dependencies are closed |
 | `--manifest <PATH>` | Write a JSON manifest |
 | `--no-verify` | Skip the final verification |
+| `--no-find-fallback` | Disable the last-resort whole-tree soname search |
 | `--dry-run` | Print the plan and exit |
 
 ### tree / show / patch
@@ -240,6 +244,8 @@ simulation is still enforced and a note is printed.
 - The non-root verification runs the loader with a host overlay and is approximate: it
   emits a warning instead of failing (the in-tree simulation is still enforced). Run as
   root in Docker for the exact `chroot` check.
+- The last-resort whole-tree search is a heuristic: it is bounded, deterministic and
+  validated, but for strict reproducibility pass `--no-find-fallback` in CI.
 
 ## Development
 

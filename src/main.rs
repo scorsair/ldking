@@ -93,6 +93,9 @@ enum Command {
         /// Skip the final resolution verification
         #[arg(long)]
         no_verify: bool,
+        /// Disable the last-resort filesystem search for unresolved sonames
+        #[arg(long)]
+        no_find_fallback: bool,
         /// Print the plan and exit without writing anything
         #[arg(long)]
         dry_run: bool,
@@ -132,6 +135,7 @@ fn run(cli: Cli) -> Result<()> {
             files,
             manifest,
             no_verify,
+            no_find_fallback,
             dry_run,
         } => cmd_pack(PackArgs {
             binaries,
@@ -144,6 +148,7 @@ fn run(cli: Cli) -> Result<()> {
             files,
             manifest,
             no_verify,
+            no_find_fallback,
             dry_run,
         }),
     }
@@ -317,6 +322,7 @@ struct PackArgs {
     files: Vec<String>,
     manifest: Option<PathBuf>,
     no_verify: bool,
+    no_find_fallback: bool,
     dry_run: bool,
 }
 
@@ -356,7 +362,13 @@ fn guard_out(out: &Path, sysroot: &Path, plan: &planner::PackPlan) -> Result<()>
 }
 
 fn cmd_pack(a: PackArgs) -> Result<()> {
-    let mut ctx = SearchContext::new(&a.sysroot, a.ld_library_path.as_deref());
+    let mut ctx = SearchContext::new(&a.sysroot, a.ld_library_path.as_deref())
+        .with_deep_search(!a.no_find_fallback);
+    // Never let the deep search pick up files from the output tree itself.
+    let out_abs = a.out.canonicalize().unwrap_or_else(|_| a.out.clone());
+    if let Ok(img) = image_of_canonical(&out_abs, &a.sysroot) {
+        ctx.skip_deep_search_dir(&img);
+    }
     let mut binaries = Vec::new();
     for b in &a.binaries {
         let real = b
@@ -400,6 +412,7 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
     };
 
     let mut plan = planner::build_plan(&binaries, &files, &opts, &mut ctx)?;
+    plan.warnings.append(&mut ctx.notes);
 
     guard_out(&a.out, &a.sysroot, &plan)?;
 
@@ -569,16 +582,21 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
     let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
     let includes: std::collections::HashSet<&String> = opts.user_includes.iter().collect();
 
-    // file name -> copied destinations (owned: plan.objects is mutated below)
+    // file name -> copied destinations (owned: plan.objects is mutated below).
+    // Includes symlink plan items: DT_NEEDED normally names the soname, which
+    // is a symlink to the real file (libfoo.so.1 -> libfoo.so.1.2.3).
     let copied_by_name: std::collections::HashMap<String, Vec<String>> = {
         let mut m: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
-        for o in &plan.objects {
-            let name = Path::new(&o.dest)
+        for item in &plan.items {
+            let name = Path::new(&item.dest)
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            m.entry(name).or_default().push(o.dest.clone());
+            let e = m.entry(name).or_default();
+            if !e.contains(&item.dest) {
+                e.push(item.dest.clone());
+            }
         }
         m
     };

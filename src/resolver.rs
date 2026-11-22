@@ -32,6 +32,14 @@ pub struct SearchContext {
     /// Bundler heuristic: extra image-space dirs searched after all
     /// standard rules (e.g. the directory of the packed binary).
     pub extra_dirs: Vec<String>,
+    /// Last-resort filesystem search for the soname (enabled for `pack`).
+    pub deep_search: bool,
+    /// Image-space directories excluded from the deep search (e.g. --out).
+    pub deep_search_skip: Vec<String>,
+    /// Diagnostics produced by fallback resolutions.
+    pub notes: Vec<String>,
+    /// Cache of deep-search results: soname -> image path.
+    deep_cache: std::collections::HashMap<String, Option<String>>,
 }
 
 impl SearchContext {
@@ -78,6 +86,23 @@ impl SearchContext {
             conf_dirs,
             ld_cache,
             extra_dirs: Vec::new(),
+            deep_search: false,
+            deep_search_skip: Vec::new(),
+            notes: Vec::new(),
+            deep_cache: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Enable/disable the last-resort filesystem search for sonames.
+    pub fn with_deep_search(mut self, enabled: bool) -> Self {
+        self.deep_search = enabled;
+        self
+    }
+
+    /// Skip an image-space directory during the deep search (the output tree).
+    pub fn skip_deep_search_dir(&mut self, image_path: &str) {
+        if image_path != "/" {
+            self.deep_search_skip.push(image_path.to_string());
         }
     }
 
@@ -193,7 +218,10 @@ impl SearchContext {
                 if let Some(p) = self.try_path_list(&defaults, needed) {
                     return Some((make_abs_image(&p, &self.sysroot), p));
                 }
-                self.try_path_list(&self.extra_dirs, needed)
+                if let Some(p) = self.try_path_list(&self.extra_dirs, needed) {
+                    return Some((make_abs_image(&p, &self.sysroot), p));
+                }
+                self.deep_search(needed, obj.machine)
                     .map(|p| (make_abs_image(&p, &self.sysroot), p))
             }
             LibcFlavor::Musl => {
@@ -215,10 +243,150 @@ impl SearchContext {
                 if let Some(p) = self.try_path_list(&defaults, needed) {
                     return Some((make_abs_image(&p, &self.sysroot), p));
                 }
-                self.try_path_list(&self.extra_dirs, needed)
+                if let Some(p) = self.try_path_list(&self.extra_dirs, needed) {
+                    return Some((make_abs_image(&p, &self.sysroot), p));
+                }
+                self.deep_search(needed, obj.machine)
                     .map(|p| (make_abs_image(&p, &self.sysroot), p))
             }
         }
+    }
+
+    /// Last-resort search: walk the sysroot looking for a file named exactly
+    /// like the soname, validate it (ELF machine + DT_SONAME) and pick the
+    /// best candidate by a deterministic preference order. Records a note so
+    /// pack can surface how the dependency was found.
+    fn deep_search(&mut self, name: &str, machine: u16) -> Option<PathBuf> {
+        if !self.deep_search || name.contains('/') {
+            return None;
+        }
+        if let Some(cached) = self.deep_cache.get(name) {
+            return cached.as_ref().map(|img| self.to_host(img));
+        }
+
+        let mut candidates = walk_for_name(
+            &self.sysroot,
+            name,
+            &self.deep_search_skip,
+            &mut 400_000usize,
+        );
+        candidates.sort_by(|a, b| {
+            (preference(a), a.matches('/').count(), a).cmp(&(
+                preference(b),
+                b.matches('/').count(),
+                b,
+            ))
+        });
+
+        let chosen = candidates.into_iter().find(|img| {
+            let host = self.to_host(img);
+            std::fs::metadata(&host).is_ok_and(|m| m.is_file())
+                && validate_candidate(&host, name, machine)
+        });
+        if let Some(img) = &chosen {
+            self.notes.push(format!(
+                "`{name}` was not found by ld.so rules; using {img} (deep filesystem search)"
+            ));
+        }
+        self.deep_cache.insert(name.to_string(), chosen.clone());
+        chosen.map(|img| self.to_host(&img))
+    }
+}
+
+/// Deterministic directory preference for deep-search candidates.
+fn preference(path: &str) -> u8 {
+    const PREFIXES: [&str; 10] = [
+        "/usr/lib64/",
+        "/usr/lib/",
+        "/lib64/",
+        "/lib/",
+        "/usr/local/lib64/",
+        "/usr/local/lib/",
+        "/usr/local/libexec/",
+        "/opt/",
+        "/usr/libexec/",
+        "/usr/share/",
+    ];
+    PREFIXES
+        .iter()
+        .position(|p| path.starts_with(p))
+        .map(|i| i as u8)
+        .unwrap_or(20)
+}
+
+/// Recursively collect image paths named `name` under `sysroot`, skipping
+/// kernel pseudo-filesystems and the output tree. `budget` bounds the number
+/// of visited directory entries.
+fn walk_for_name(
+    sysroot: &Path,
+    name: &str,
+    skip_image_dirs: &[String],
+    budget: &mut usize,
+) -> Vec<String> {
+    use std::collections::VecDeque;
+    let mut found = Vec::new();
+    let mut queue: VecDeque<(std::path::PathBuf, String)> =
+        VecDeque::from([(sysroot.to_path_buf(), "/".to_string())]);
+    let pseudo = ["proc", "sys", "dev", "run"];
+
+    while let Some((host_dir, image_dir)) = queue.pop_front() {
+        if *budget == 0 {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&host_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            let child_image = if image_dir == "/" {
+                format!("/{fname}")
+            } else {
+                format!("{image_dir}/{fname}")
+            };
+            // never descend into virtual filesystems, the output tree, or
+            // copies of ourselves
+            if image_dir == "/" && pseudo.contains(&fname.as_str()) {
+                continue;
+            }
+            if skip_image_dirs.iter().any(|s| s == &child_image) {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => queue.push_back((entry.path(), child_image)),
+                _ => {
+                    if fname == name {
+                        found.push(child_image);
+                        if found.len() >= 64 {
+                            *budget = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A deep-search candidate must be a compatible ELF object and, when it
+/// declares a soname, that soname must match the requested one.
+fn validate_candidate(host: &Path, name: &str, machine: u16) -> bool {
+    let Ok(bytes) = std::fs::read(host) else {
+        return false;
+    };
+    let Ok(elf) = goblin::elf::Elf::parse(&bytes) else {
+        return false;
+    };
+    if elf.header.e_machine != machine {
+        return false;
+    }
+    match elf.soname {
+        Some(soname) => soname == name,
+        None => true,
     }
 }
 
