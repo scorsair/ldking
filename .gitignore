@@ -1,4 +1,6 @@
 /target
+/dist
+/.opencode/
+/opencode
 Cargo.lock.bak
 *.rs.bk
-.opencode

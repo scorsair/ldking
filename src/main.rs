@@ -9,6 +9,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use planner::{Kind, PackOptions};
 use resolver::SearchContext;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -734,15 +736,30 @@ fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
             continue;
         }
         let (cmd, label) = if is_root {
-            (
-                std::process::Command::new("chroot")
-                    .arg(out)
-                    .arg(interp)
-                    .arg("--list")
-                    .arg(&obj.dest)
-                    .output(),
-                "chroot",
-            )
+            // Enter the assembled tree with chroot(2) in the child before
+            // exec: this works in minimal build containers (distroless,
+            // scratch-based) that ship no `chroot` binary.
+            let root = out
+                .canonicalize()
+                .with_context(|| format!("canonicalise {}", out.display()))?;
+            let c_root = std::ffi::CString::new(root.as_os_str().as_bytes())
+                .context("chroot path contains a NUL byte")?;
+            let mut cmd = std::process::Command::new(interp);
+            cmd.arg("--list").arg(&obj.dest);
+            // SAFETY: pre_exec runs in the forked child before exec; the
+            // closure only calls async-signal-safe chroot(2)/chdir(2).
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::chroot(c_root.as_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::chdir(c"/".as_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            (cmd.output(), "chroot")
         } else {
             (
                 std::process::Command::new(out.join(interp.trim_start_matches('/')))

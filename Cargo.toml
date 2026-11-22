@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "development-tools"]
 goblin = { version = "0.10", default-features = false, features = ["std", "elf64", "elf32", "endian_fd"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 
 [profile.release]
 strip = true

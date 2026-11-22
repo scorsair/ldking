@@ -63,18 +63,33 @@ ldd and copy". ldking solves the last-mile problem of minimal container images:
 
 ## Install
 
+### Prebuilt static binary (recommended)
+
+Releases ship `ldking-linux-amd64` — a **fully static musl build with no glibc
+dependency** that runs on any x86_64 Linux distribution: Oracle Linux/RHEL,
+Debian/Ubuntu, Alpine, distroless and `scratch`. Download it, verify the
+checksum and run it — no runtime libraries required.
+
+### From source
+
 ```sh
-cargo install ldking
+cargo install ldking          # host-native build (links the system's glibc)
 ```
 
-Or build from source:
+### Static build (same as release artifacts)
 
 ```sh
 git clone https://github.com/scorsair/ldking
 cd ldking
-cargo build --release
-# target/release/ldking (~1.1 MiB, LTO, stripped)
+make build                    # target/x86_64-unknown-linux-musl/release/ldking
+make dist                     # dist/ldking-linux-amd64 + .sha256
+make verify                   # runs the artifact in oraclelinux:9 + distroless
 ```
+
+A glibc-linked build is tied to the glibc of the machine that compiled it
+(modern Rust std uses glibc 2.39 `pidfd_*` symbols, for example), which is why
+the release artifact is built against musl. Use `make build` (or the CI
+artifact) whenever the binary must run on a different distribution.
 
 ## Usage
 
@@ -238,12 +253,20 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
-The produced binary links against the distribution glibc (2.34), so build `ldking`
-in the same (or an older) base image as the one you will run it in. Distributions
-with a merged-usr layout (RHEL/Oracle Linux/Fedora, Debian 12+) are fully
-supported: `/lib64`, `/lib` and `/bin` directory symlinks are recreated in the
-packed tree, so `PT_INTERP` paths such as `/lib64/ld-linux-x86-64.so.2` resolve.
-A CI job builds and tests in `oraclelinux:9` on every change.
+For a binary that runs everywhere, build the static musl artifact instead
+(`make build`); this needs the `x86_64-unknown-linux-musl` target:
+
+```sh
+dnf install -y rust cargo gcc musl-gcc
+rustup target add x86_64-unknown-linux-musl   # if using rustup; dnf rust ships no rustup
+cargo build --release --locked --target x86_64-unknown-linux-musl
+```
+
+Distributions with a merged-usr layout (RHEL/Oracle Linux/Fedora, Debian 12+)
+are fully supported: `/lib64`, `/lib` and `/bin` directory symlinks are
+recreated in the packed tree, so `PT_INTERP` paths such as
+`/lib64/ld-linux-x86-64.so.2` resolve. CI builds and tests in `oraclelinux:9`
+on every change and verifies the static artifact there.
 
 ## License
 

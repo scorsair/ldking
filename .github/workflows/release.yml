@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish the static artifact
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static binary and checksums
+        run: make dist
+
+      - name: Runtime check on Oracle Linux 9
+        run: |
+          docker run --rm -v "$PWD/dist/ldking-linux-amd64:/ldking:ro" \
+            oraclelinux:9 /ldking --version
+
+      - name: Runtime check on distroless/static
+        run: |
+          docker run --rm -v "$PWD/dist/ldking-linux-amd64:/ldking:ro" \
+            gcr.io/distroless/static-debian12 /ldking --version
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ldking-linux-amd64
+            dist/ldking-linux-amd64.sha256
+          generate_release_notes: true

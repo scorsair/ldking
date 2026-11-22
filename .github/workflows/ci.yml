@@ -68,3 +68,39 @@ jobs:
           cargo build --release --locked
           cargo test --release --locked
           ./target/release/ldking --version
+
+  static-musl:
+    name: Static musl artifact (runs on any distro)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static binary
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Assert it is fully static
+        run: |
+          file target/x86_64-unknown-linux-musl/release/ldking
+          if ldd target/x86_64-unknown-linux-musl/release/ldking 2>&1 | grep -qv "not a dynamic executable\|statically linked"; then
+            echo "binary is dynamically linked" >&2; exit 1
+          fi
+
+      - name: Tests (static target)
+        run: cargo test --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Run artifact on Oracle Linux 9
+        run: |
+          docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release/ldking:/ldking:ro" \
+            oraclelinux:9 /ldking --version
+
+      - name: Run artifact on distroless/static
+        run: |
+          docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release/ldking:/ldking:ro" \
+            gcr.io/distroless/static-debian12 /ldking --version
