@@ -1558,3 +1558,83 @@ fn patch_preserves_permissions() {
 
     let _ = std::fs::remove_dir_all(&fix.dir);
 }
+
+/// Exit codes distinguish usage errors (2), verification failures (3) and
+/// generic runtime errors (1).
+#[test]
+fn exit_codes_are_distinct() {
+    let root = unique_dir("exit-codes");
+
+    let out = Command::new(ldking())
+        .args(["pack", "-o", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "usage error code");
+
+    let out = Command::new(ldking())
+        .args([
+            "pack",
+            "-b",
+            "/nonexistent/ldking-no-such-file",
+            "-o",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "runtime error code");
+
+    if have_cc() {
+        let fix = build_fixture("exit-verify");
+        let (out, err, ok) = pack_out(&[
+            "pack",
+            "-b",
+            fix.main.to_str().unwrap(),
+            "-o",
+            root.to_str().unwrap(),
+            "--no-find-fallback",
+        ]);
+        assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+        let lib = walk(&root)
+            .into_iter()
+            .find(|p| p.ends_with("libadd3.so"))
+            .unwrap();
+        std::fs::remove_file(&lib).unwrap();
+        let out = Command::new(ldking())
+            .args(["verify", "--root", root.to_str().unwrap(), "--no-live"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "verification error code");
+        let _ = std::fs::remove_dir_all(&fix.dir);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// -q keeps stdout empty while warnings/errors stay on stderr.
+#[test]
+fn quiet_suppresses_informational_output() {
+    let root = unique_dir("quiet");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        "/bin/true",
+        "-o",
+        root.to_str().unwrap(),
+        "--no-find-fallback",
+        "-q",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.trim().is_empty(), "quiet stdout:\n{out}");
+
+    let (out, err, ok) = pack_out(&[
+        "verify",
+        "--root",
+        root.to_str().unwrap(),
+        "--no-live",
+        "-q",
+    ]);
+    assert!(ok, "verify failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.trim().is_empty(), "quiet verify stdout:\n{out}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

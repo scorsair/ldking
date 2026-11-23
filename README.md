@@ -74,7 +74,8 @@ ldd and copy". ldking solves the last-mile problem of minimal container images:
 
 ### Prebuilt static binary (recommended)
 
-Releases ship `ldking-linux-amd64` — a **fully static musl build with no glibc
+Releases ship `ldking-linux-amd64` (plus a versioned `ldking-<version>-linux-amd64`)
+— a **fully static musl build with no glibc
 dependency** that runs on any x86_64 Linux distribution: Oracle Linux/RHEL,
 Debian/Ubuntu, Alpine, distroless and `scratch`. Download it, verify the
 checksum and run it — no runtime libraries required.
@@ -100,7 +101,7 @@ cargo install ldking          # host-native build (links the system's glibc)
 git clone https://github.com/scorsair/ldking
 cd ldking
 make build                    # target/x86_64-unknown-linux-musl/release/ldking
-make dist                     # dist/ldking-linux-amd64 + .sha256
+make dist                     # dist/ldking-linux-amd64, dist/ldking-<ver>-linux-amd64, .sha256
 make verify                   # runs the artifact in oraclelinux:9 + distroless
 ```
 
@@ -153,6 +154,7 @@ ldking pack --file /opt/app/plugins/{a.so,b.so} -o /out
 | `--no-env` | Ignore `LD_LIBRARY_PATH` from the process environment |
 | `--strict-verify` | Treat approximate (non-root) loader failures as fatal |
 | `--dry-run` | Print the plan (including warnings) and exit without writing |
+| `-q, --quiet` | Suppress informational output; warnings/errors stay on stderr |
 
 ### verify
 
@@ -164,6 +166,7 @@ reported as missing, and `--strict` makes non-root loader failures fatal.
 ```sh
 ldking verify --root /out
 ldking verify --root /out --no-live    # simulation only
+ldking verify --root /out -q           # exit status only
 ```
 
 ### tree / show / patch
@@ -226,7 +229,17 @@ ldking pack -b ./mytool -o /out --manifest manifest.json
 ```
 
 Failures exit non-zero with the exact missing dependency, so `docker build` stops at the
-offending layer.
+offending layer. Exit codes are stable:
+
+| Code | Meaning |
+|------|---------|
+| `0` | success |
+| `1` | runtime/I/O failure |
+| `2` | invalid arguments (clap also uses 2 for parse errors) |
+| `3` | verification failed |
+
+Raw loader diagnostics (`ld.so --list`) go to stderr, so stdout stays limited to the plan,
+patch list and verification summary.
 
 ## How it works
 

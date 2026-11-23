@@ -15,6 +15,52 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 
+/// Exit codes: clap uses 2 for parse errors; keep user-input errors and
+/// verification failures distinguishable from generic runtime failures.
+const EXIT_USAGE: i32 = 2;
+const EXIT_VERIFY: i32 = 3;
+
+#[derive(Debug)]
+struct ExitCode {
+    code: i32,
+    message: String,
+}
+
+impl std::fmt::Display for ExitCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExitCode {}
+
+fn coded(code: i32, msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ExitCode {
+        code,
+        message: msg.into(),
+    })
+}
+
+macro_rules! usage_bail {
+    ($($arg:tt)*) => {
+        return Err(coded(EXIT_USAGE, format!($($arg)*)))
+    };
+}
+
+macro_rules! say {
+    ($quiet:expr, $($arg:tt)*) => {
+        if !$quiet {
+            println!($($arg)*);
+        }
+    };
+}
+
+macro_rules! verify_bail {
+    ($($arg:tt)*) => {
+        return Err(coded(EXIT_VERIFY, format!($($arg)*)))
+    };
+}
+
 #[derive(Parser)]
 #[command(
     name = "ldking",
@@ -113,6 +159,9 @@ enum Command {
         /// Print the plan and warnings, then exit without writing anything
         #[arg(long)]
         dry_run: bool,
+        /// Suppress informational output (warnings and errors are kept)
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
     /// Verify an already assembled tree: every ELF dependency must resolve
     /// inside it (read-only, useful after several packs into one root)
@@ -126,6 +175,9 @@ enum Command {
         /// Treat approximate (non-root) loader failures as fatal
         #[arg(long)]
         strict: bool,
+        /// Suppress informational output (missing dependencies are kept)
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
 }
 
@@ -133,7 +185,8 @@ fn main() {
     let cli = Cli::parse();
     if let Err(e) = run(cli) {
         eprintln!("error: {e:#}");
-        std::process::exit(1);
+        let code = e.downcast_ref::<ExitCode>().map(|c| c.code).unwrap_or(1);
+        std::process::exit(code);
     }
 }
 
@@ -166,6 +219,7 @@ fn run(cli: Cli) -> Result<()> {
             no_env,
             strict_verify,
             dry_run,
+            quiet,
         } => {
             // Expand brace expressions here: `RUN` uses /bin/sh, which does not
             // perform brace expansion. Arguments already expanded by bash
@@ -187,13 +241,15 @@ fn run(cli: Cli) -> Result<()> {
                 no_env,
                 strict_verify,
                 dry_run,
+                quiet,
             })
         }
         Command::Verify {
             root,
             no_live,
             strict,
-        } => cmd_verify(&root, no_live, strict),
+            quiet,
+        } => cmd_verify(&root, no_live, strict, quiet),
     }
 }
 
@@ -374,7 +430,7 @@ fn cmd_patch(
     output: Option<PathBuf>,
 ) -> Result<()> {
     if runpath.is_none() && interp.is_none() {
-        bail!("nothing to do: pass --runpath and/or --interp");
+        usage_bail!("nothing to do: pass --runpath and/or --interp");
     }
     let mut bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     if let Some(rp) = &runpath {
@@ -415,6 +471,7 @@ struct PackArgs {
     no_env: bool,
     strict_verify: bool,
     dry_run: bool,
+    quiet: bool,
 }
 
 fn out_is_inside_sysroot(out: &Path, sysroot: &Path) -> bool {
@@ -465,7 +522,7 @@ fn guard_out(out: &Path, sysroot: &Path, plan: &planner::PackPlan) -> Result<()>
 
 fn cmd_pack(a: PackArgs) -> Result<()> {
     if a.binaries.is_empty() && a.files.is_empty() {
-        bail!("nothing to pack: pass at least one --binary or --file");
+        usage_bail!("nothing to pack: pass at least one --binary or --file");
     }
     let mut ctx = SearchContext::new(&a.sysroot, a.ld_library_path.as_deref(), !a.no_env)
         .with_deep_search(!a.no_find_fallback);
@@ -491,7 +548,10 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
     let mut files = Vec::new();
     for f in &a.files {
         let (src, dest) = match f.split_once(':') {
-            Some((s, d)) => (s.to_string(), paths::normalize_dest(d)?),
+            Some((s, d)) => (
+                s.to_string(),
+                paths::normalize_dest(d).map_err(|e| coded(EXIT_USAGE, e.to_string()))?,
+            ),
             None => {
                 let real = Path::new(f)
                     .canonicalize()
@@ -521,7 +581,9 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
 
     guard_out(&a.out, &a.sysroot, &plan)?;
 
-    print_plan(&plan);
+    if !a.quiet {
+        print_plan(&plan);
+    }
 
     // Surface planner warnings before anything else: they explain why a
     // dependency may be missing (e.g. an unresolvable soname) and matter even
@@ -534,22 +596,33 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
     }
 
     if a.dry_run {
-        println!("\ndry run: nothing written (repair and verification not run)");
+        if !a.quiet {
+            println!("\ndry run: nothing written (repair and verification not run)");
+        }
         return Ok(());
     }
 
     copier::materialize(&a.out, &plan.items)?;
-    println!(
-        "\npacked {} file(s) into {}",
-        plan.items.len(),
-        a.out.display()
-    );
+    if !a.quiet {
+        println!(
+            "\npacked {} file(s) into {}",
+            plan.items.len(),
+            a.out.display()
+        );
+    }
 
-    apply_patches(&a.out, &mut plan)?;
+    apply_patches(&a.out, &mut plan, a.quiet)?;
 
     // Repair is part of building a working tree and always runs; --no-verify
     // only relaxes the final simulation/loader check.
-    verify_tree(&a.out, &mut plan, &opts, !a.no_verify, a.strict_verify)?;
+    verify_tree(
+        &a.out,
+        &mut plan,
+        &opts,
+        !a.no_verify,
+        a.strict_verify,
+        a.quiet,
+    )?;
 
     if let Some(mpath) = &a.manifest {
         let verification = if a.no_verify { "skipped" } else { "ok" };
@@ -560,7 +633,7 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
 }
 
 /// Read-only verification of an assembled tree (no repair).
-fn cmd_verify(root: &Path, no_live: bool, strict: bool) -> Result<()> {
+fn cmd_verify(root: &Path, no_live: bool, strict: bool, quiet: bool) -> Result<()> {
     let root = root
         .canonicalize()
         .with_context(|| format!("resolve {}", root.display()))?;
@@ -570,7 +643,7 @@ fn cmd_verify(root: &Path, no_live: bool, strict: bool) -> Result<()> {
     let mut tree_ctx = resolver::SearchContext::new(&root, None, false);
     let objects = collect_tree_objects(&root)?;
     if objects.is_empty() {
-        bail!("no ELF objects found under {}", root.display());
+        verify_bail!("no ELF objects found under {}", root.display());
     }
 
     let mut missing = 0usize;
@@ -583,18 +656,19 @@ fn cmd_verify(root: &Path, no_live: bool, strict: bool) -> Result<()> {
         }
     }
     if missing > 0 {
-        bail!(
+        verify_bail!(
             "verification failed: {missing} unresolved dependenc(ies) in {}",
             root.display()
         );
     }
-    println!(
+    say!(
+        quiet,
         "checked {} ELF object(s): all dependencies resolve inside the tree",
         objects.len()
     );
 
     if !no_live {
-        live_check(&root, &objects, strict)?;
+        live_check(&root, &objects, strict, quiet)?;
     }
     Ok(())
 }
@@ -690,7 +764,7 @@ fn print_plan(plan: &planner::PackPlan) {
     }
 }
 
-fn apply_patches(out: &Path, plan: &mut planner::PackPlan) -> Result<()> {
+fn apply_patches(out: &Path, plan: &mut planner::PackPlan, quiet: bool) -> Result<()> {
     let mut errors: Vec<String> = Vec::new();
     // Clone the (small) patch list so the plan can be updated while iterating.
     let patches = plan.patches.clone();
@@ -701,7 +775,13 @@ fn apply_patches(out: &Path, plan: &mut planner::PackPlan) -> Result<()> {
         let outcome = patcher::set_runpath(&mut bytes, rp);
         match outcome {
             Ok(o) => {
-                println!("patched {} runpath -> {} ({})", p.dest, rp, o.describe());
+                say!(
+                    quiet,
+                    "patched {} runpath -> {} ({})",
+                    p.dest,
+                    rp,
+                    o.describe()
+                );
                 write_atomic(&dest, &bytes)?;
                 // Keep the in-memory object in sync with the file on disk so
                 // verification simulates the tree as it actually is and never
@@ -749,6 +829,7 @@ fn verify_tree(
     opts: &PackOptions,
     check: bool,
     strict_verify: bool,
+    quiet: bool,
 ) -> Result<()> {
     let mut tree_ctx = resolver::SearchContext::new(out, None, false);
     let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
@@ -794,7 +875,7 @@ fn verify_tree(
                     obj.info.image_path
                 );
                 if check {
-                    bail!("verification failed: {msg}");
+                    verify_bail!("verification failed: {msg}");
                 }
                 eprintln!("warning: {msg}");
                 continue;
@@ -826,7 +907,7 @@ fn verify_tree(
                         obj.info.image_path
                     );
                     if check {
-                        bail!("verification failed: {msg}");
+                        verify_bail!("verification failed: {msg}");
                     }
                     eprintln!("warning: {msg}");
                 }
@@ -840,7 +921,7 @@ fn verify_tree(
     // dynstr space), fall back to exposing the libraries from a directory the
     // loader searches by default, via relative symlinks.
     if !repairs.is_empty() {
-        println!("\nrepairing rpath:");
+        say!(quiet, "\nrepairing rpath:");
         for (obj_dest, missing) in &repairs {
             let obj = plan
                 .objects
@@ -877,7 +958,8 @@ fn verify_tree(
             match patcher::set_runpath(&mut bytes, &new_value) {
                 Ok(outcome) => {
                     write_atomic(&host, &bytes)?;
-                    println!(
+                    say!(
+                        quiet,
                         "  ~ {} runpath: {} ({})",
                         obj_dest,
                         new_value,
@@ -908,7 +990,8 @@ fn verify_tree(
                 Err(err) => {
                     // No space for the new R[UN]PATH: link the libraries into
                     // a default search directory instead of patching the ELF.
-                    println!(
+                    say!(
+                        quiet,
                         "  ! {obj_dest}: rpath repair not possible ({err}); \
                          linking libraries into a default search directory"
                     );
@@ -922,7 +1005,7 @@ fn verify_tree(
                             })?;
                         match link_into_default_dir(out, obj, soname, &lib_dest)? {
                             Some((dest, target)) => {
-                                println!("    + [lib ] {dest} -> {target}");
+                                say!(quiet, "    + [lib ] {dest} -> {target}");
                                 plan.items.push(planner::PlanItem {
                                     src: None,
                                     dest,
@@ -933,7 +1016,7 @@ fn verify_tree(
                             None => {
                                 let msg = format!("cannot repair `{soname}` for {obj_dest}: {err}");
                                 if check {
-                                    bail!("verification failed: {msg}");
+                                    verify_bail!("verification failed: {msg}");
                                 }
                                 eprintln!("warning: {msg}");
                             }
@@ -957,7 +1040,7 @@ fn verify_tree(
                     obj.info.image_path
                 );
                 if check {
-                    bail!("verification failed: {msg}");
+                    verify_bail!("verification failed: {msg}");
                 }
                 eprintln!("warning: {msg}");
                 unresolved += 1;
@@ -966,14 +1049,20 @@ fn verify_tree(
     }
 
     if check {
-        println!("verification: all dependencies resolve inside the tree");
+        say!(
+            quiet,
+            "verification: all dependencies resolve inside the tree"
+        );
         // 4. live check with the real loader
-        live_check(out, &plan.objects, strict_verify)?;
+        live_check(out, &plan.objects, strict_verify, quiet)?;
     } else {
         if unresolved > 0 {
             eprintln!("warning: {unresolved} unresolved dependenc(ies) after repair");
         }
-        println!("verification skipped (--no-verify): repairs applied, loader check not run");
+        say!(
+            quiet,
+            "verification skipped (--no-verify): repairs applied, loader check not run"
+        );
     }
     Ok(())
 }
@@ -1030,11 +1119,17 @@ fn link_into_default_dir(
     )))
 }
 
-fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: bool) -> Result<()> {
+fn live_check(
+    out: &Path,
+    objects: &[planner::PlannedObject],
+    strict_verify: bool,
+    quiet: bool,
+) -> Result<()> {
     let is_root = uid0();
     for obj in objects.iter().filter(|o| o.kind == Kind::Binary) {
         let Some(interp) = &obj.info.interp else {
-            println!(
+            say!(
+                quiet,
                 "verify {}: static binary, nothing to check",
                 obj.info.image_path
             );
@@ -1042,7 +1137,8 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
         };
         let is_musl = interp.contains("musl");
         if is_musl {
-            println!(
+            say!(
+                quiet,
                 "verify {}: musl loader does not support --list, skipped (static simulation passed)",
                 obj.info.image_path
             );
@@ -1083,7 +1179,11 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
                 .env_remove("LD_LIBRARY_PATH");
             (cmd.output(), "approximate (no chroot)")
         };
-        println!("verify ({label}): {interp} --list {}", obj.info.image_path);
+        say!(
+            quiet,
+            "verify ({label}): {interp} --list {}",
+            obj.info.image_path
+        );
         match cmd {
             Ok(o) => {
                 let out_text = format!(
@@ -1091,9 +1191,12 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
                     String::from_utf8_lossy(&o.stdout),
                     String::from_utf8_lossy(&o.stderr)
                 );
-                print!("{}", String::from_utf8_lossy(&o.stdout));
-                if !o.stderr.is_empty() {
-                    eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                // Raw loader output is diagnostic: stderr, and silent with -q.
+                if !quiet {
+                    eprint!("{}", String::from_utf8_lossy(&o.stdout));
+                    if !o.stderr.is_empty() {
+                        eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                    }
                 }
                 let bad = [
                     "not found",
@@ -1104,7 +1207,7 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
                 .any(|m| out_text.contains(m));
                 if bad {
                     if is_root || strict_verify {
-                        bail!(
+                        verify_bail!(
                             "verification failed for {} (loader reported missing libraries)",
                             obj.info.image_path
                         );
@@ -1118,7 +1221,7 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
                 }
                 if !o.status.success() {
                     if is_root || strict_verify {
-                        bail!(
+                        verify_bail!(
                             "verification failed for {}: loader exited with {}",
                             obj.info.image_path,
                             o.status
@@ -1137,7 +1240,7 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
             // let the strict in-tree simulation stand.
             Err(e) => {
                 if strict_verify {
-                    bail!("verification failed for {}: {e}", obj.info.image_path);
+                    verify_bail!("verification failed for {}: {e}", obj.info.image_path);
                 }
                 eprintln!(
                     "warning: could not live-check {}: {e} (the in-tree simulation passed)",

@@ -12,14 +12,12 @@ const MAX_RESULTS: usize = 4096;
 
 /// Expand one argument into all of its brace alternatives.
 ///
-/// Supported forms mirror the common bash subset:
-/// * alternatives: `{a,b,c}` (nested groups are allowed)
-/// * integer ranges: `{1..5}`, `{01..05}`, `{5..1}`, `{1..9..2}`
-/// * character ranges: `{a..e}`, `{a..z..2}`
+/// Supported form: alternatives `{a,b,c}` (nested groups are allowed).
 ///
-/// A group without a comma or a valid range is left untouched (`{x}`) and an
-/// unterminated group is returned verbatim, matching bash. Braces are not
-/// escape-aware: ELF paths do not normally contain braces.
+/// A group without a comma is left untouched (`{x}`, `{1..5}`) and an
+/// unterminated group is returned verbatim, matching bash. Path ranges are
+/// deliberately not implemented: they are not useful for ELF paths. Braces
+/// are not escape-aware.
 pub fn expand(input: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     expand_into(input, &mut out)?;
@@ -97,99 +95,7 @@ fn alternatives(inner: &str) -> Option<Vec<String>> {
         parts.push(inner[start..].to_string());
         return Some(parts);
     }
-    expand_range(inner)
-}
-
-/// Expand `start..end` or `start..end..step`, numeric or single character.
-fn expand_range(inner: &str) -> Option<Vec<String>> {
-    let parts: Vec<&str> = inner.split("..").collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return None;
-    }
-    let step = match parts.get(2) {
-        Some(s) => Some(s.parse::<i64>().ok()?),
-        None => None,
-    };
-    if step == Some(0) {
-        return None;
-    }
-
-    if let (Ok(a), Ok(b)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
-        let step = step.map(i64::abs).unwrap_or(1);
-        let pad = if a >= 0 && b >= 0 && (is_zero_padded(parts[0]) || is_zero_padded(parts[1])) {
-            parts[0].len().max(parts[1].len())
-        } else {
-            0
-        };
-        let mut out = Vec::new();
-        let mut v = a;
-        if a <= b {
-            while v <= b {
-                out.push(format_number(v, pad));
-                if out.len() > MAX_RESULTS {
-                    return None;
-                }
-                v += step;
-            }
-        } else {
-            while v >= b {
-                out.push(format_number(v, pad));
-                if out.len() > MAX_RESULTS {
-                    return None;
-                }
-                v -= step;
-            }
-        }
-        return Some(out);
-    }
-
-    // Single-character ranges such as {a..e}; only ASCII is supported.
-    let (a, b) = (
-        single_ascii(parts[0])? as i32,
-        single_ascii(parts[1])? as i32,
-    );
-    let step = step.map(|v| v.unsigned_abs() as i32).unwrap_or(1).max(1);
-    let mut out = Vec::new();
-    let mut v = a;
-    if a <= b {
-        while v <= b {
-            out.push((v as u8 as char).to_string());
-            if out.len() > MAX_RESULTS {
-                return None;
-            }
-            v += step;
-        }
-    } else {
-        while v >= b {
-            out.push((v as u8 as char).to_string());
-            if out.len() > MAX_RESULTS {
-                return None;
-            }
-            v -= step;
-        }
-    }
-    Some(out)
-}
-
-fn single_ascii(s: &str) -> Option<u32> {
-    let mut chars = s.chars();
-    let c = chars.next()?;
-    if chars.next().is_some() || !c.is_ascii() {
-        return None;
-    }
-    Some(c as u32)
-}
-
-fn is_zero_padded(s: &str) -> bool {
-    s.len() > 1 && s.starts_with('0')
-}
-
-fn format_number(v: i64, pad: usize) -> String {
-    if pad > 0 && v >= 0 {
-        format!("{v:0pad$}")
-    } else {
-        v.to_string()
-    }
+    None
 }
 
 #[cfg(test)]
@@ -224,12 +130,9 @@ mod tests {
     }
 
     #[test]
-    fn expands_ranges() {
-        check("/lib{1..3}.so", &["/lib1.so", "/lib2.so", "/lib3.so"]);
-        check("{5..1}", &["5", "4", "3", "2", "1"]);
-        check("{01..03}", &["01", "02", "03"]);
-        check("{1..9..3}", &["1", "4", "7"]);
-        check("{a..c}", &["a", "b", "c"]);
+    fn ranges_are_left_literal() {
+        check("/lib{1..3}.so", &["/lib{1..3}.so"]);
+        check("{a..c}", &["{a..c}"]);
     }
 
     #[test]

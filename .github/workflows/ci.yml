@@ -82,25 +82,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build static binary
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Build static artifact and tests
+        run: |
+          make dist
+          cargo test --release --locked --target x86_64-unknown-linux-musl
 
       - name: Assert it is fully static
         run: |
-          file target/x86_64-unknown-linux-musl/release/ldking
-          if ldd target/x86_64-unknown-linux-musl/release/ldking 2>&1 | grep -qv "not a dynamic executable\|statically linked"; then
-            echo "binary is dynamically linked" >&2; exit 1
+          file dist/ldking-linux-amd64
+          if ! ldd dist/ldking-linux-amd64 2>&1 | grep -q "not a dynamic executable\|statically linked"; then
+            echo "artifact is dynamically linked" >&2; exit 1
           fi
+          cd dist && sha256sum -c ldking-linux-amd64.sha256
 
-      - name: Tests (static target)
-        run: cargo test --release --locked --target x86_64-unknown-linux-musl
+      - name: Pack smoke test and manifest schema
+        run: |
+          ./dist/ldking-linux-amd64 pack -b /bin/true -o /tmp/tree --manifest /tmp/manifest.json
+          jq -e '.schema_version == 1 and .verification == "ok"' /tmp/manifest.json
+          ./dist/ldking-linux-amd64 verify --root /tmp/tree --no-live
 
       - name: Run artifact on Oracle Linux 9
         run: |
-          docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release/ldking:/ldking:ro" \
+          docker run --rm -v "$PWD/dist/ldking-linux-amd64:/ldking:ro" \
             oraclelinux:9 /ldking --version
 
       - name: Run artifact on distroless/static
         run: |
-          docker run --rm -v "$PWD/target/x86_64-unknown-linux-musl/release/ldking:/ldking:ro" \
+          docker run --rm -v "$PWD/dist/ldking-linux-amd64:/ldking:ro" \
             gcr.io/distroless/static-debian12 /ldking --version

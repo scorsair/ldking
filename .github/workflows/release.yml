@@ -41,6 +41,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/ldking-linux-amd64
-            dist/ldking-linux-amd64.sha256
+            dist/ldking-*
           generate_release_notes: true
