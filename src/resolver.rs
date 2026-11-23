@@ -1,5 +1,6 @@
 use crate::elfinfo::{ElfInfo, LibcFlavor, default_dirs};
 use crate::ldconf::parse_ld_conf;
+use crate::paths::{image_of_lenient, make_abs};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -188,7 +189,7 @@ impl SearchContext {
                     if let Some(rp) = &obj.rpath
                         && let Some(p) = self.try_rpath(rp, obj.dir(), needed)
                     {
-                        return Some((make_abs_image(&p, &self.sysroot), p));
+                        return Some((image_of_lenient(&p, &self.sysroot), p));
                     }
                     if let Some(e) = exec
                         && !exec_is_same(e, obj)
@@ -196,60 +197,60 @@ impl SearchContext {
                         && let Some(rp) = &e.rpath
                         && let Some(p) = self.try_rpath(rp, e.dir(), needed)
                     {
-                        return Some((make_abs_image(&p, &self.sysroot), p));
+                        return Some((image_of_lenient(&p, &self.sysroot), p));
                     }
                 }
                 // 2. LD_LIBRARY_PATH
                 if let Some(p) = self.try_path_list(&self.ld_library_path, needed) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 // 3. DT_RUNPATH of the requesting object (direct deps only)
                 if let Some(rp) = &obj.runpath
                     && let Some(p) = self.try_rpath(rp, obj.dir(), needed)
                 {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 // 4. ld.so.cache, then ld.so.conf dirs, then defaults
                 if let Some(p) = self.try_cache(needed, obj.machine) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 if let Some(p) = self.try_path_list(&self.conf_dirs, needed) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 let defaults = default_dirs(obj.machine, obj.flavor);
                 if let Some(p) = self.try_path_list(&defaults, needed) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 if let Some(p) = self.try_path_list(&self.extra_dirs, needed) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 self.deep_search(needed, obj.machine)
-                    .map(|p| (make_abs_image(&p, &self.sysroot), p))
+                    .map(|p| (image_of_lenient(&p, &self.sysroot), p))
             }
             LibcFlavor::Musl => {
                 // musl: RPATH, LD_LIBRARY_PATH, RUNPATH, then /lib:/usr/lib
                 if let Some(rp) = &obj.rpath
                     && let Some(p) = self.try_rpath(rp, obj.dir(), needed)
                 {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 if let Some(p) = self.try_path_list(&self.ld_library_path, needed) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 if let Some(rp) = &obj.runpath
                     && let Some(p) = self.try_rpath(rp, obj.dir(), needed)
                 {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 let defaults = default_dirs(obj.machine, obj.flavor);
                 if let Some(p) = self.try_path_list(&defaults, needed) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 if let Some(p) = self.try_path_list(&self.extra_dirs, needed) {
-                    return Some((make_abs_image(&p, &self.sysroot), p));
+                    return Some((image_of_lenient(&p, &self.sysroot), p));
                 }
                 self.deep_search(needed, obj.machine)
-                    .map(|p| (make_abs_image(&p, &self.sysroot), p))
+                    .map(|p| (image_of_lenient(&p, &self.sysroot), p))
             }
         }
     }
@@ -476,28 +477,6 @@ fn is_arch_token(token: &str) -> bool {
 
 fn exec_is_same(e: &ElfInfo, obj: &ElfInfo) -> bool {
     e.real_path == obj.real_path
-}
-
-/// Image-space path for a host path under `sysroot` (returns `/`-absolute).
-fn make_abs_image(host: &Path, sysroot: &Path) -> String {
-    if let Ok(rel) = host.strip_prefix(sysroot) {
-        let rel = rel.to_string_lossy();
-        if rel.is_empty() {
-            "/".into()
-        } else {
-            format!("/{rel}")
-        }
-    } else {
-        format!("/{}", host.display())
-    }
-}
-
-fn make_abs(p: &str) -> String {
-    if p.starts_with('/') {
-        p.to_string()
-    } else {
-        format!("/{p}")
-    }
 }
 
 /// Expand `$ORIGIN`, `${ORIGIN}`, `$LIB`, `${LIB}` and `$PLATFORM` in a

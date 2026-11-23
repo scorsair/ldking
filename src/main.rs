@@ -3,6 +3,7 @@ mod copier;
 mod elfinfo;
 mod ldconf;
 mod patcher;
+mod paths;
 mod planner;
 mod resolver;
 
@@ -234,32 +235,11 @@ fn dedup_preserving_order<T: Clone + std::hash::Hash + Eq>(values: &mut Vec<T>) 
     values.retain(|v| seen.insert(v.clone()));
 }
 
-fn image_of_canonical(real: &Path, sysroot: &Path) -> Result<String> {
-    let sysroot = sysroot
-        .canonicalize()
-        .unwrap_or_else(|_| sysroot.to_path_buf());
-    match real.strip_prefix(&sysroot) {
-        Ok(rel) => {
-            let rel = rel.to_string_lossy();
-            if rel.is_empty() {
-                Ok("/".into())
-            } else {
-                Ok(format!("/{rel}"))
-            }
-        }
-        Err(_) => bail!(
-            "{} is outside sysroot {}",
-            real.display(),
-            sysroot.display()
-        ),
-    }
-}
-
 fn load_binary(path: &Path, sysroot: &Path) -> Result<elfinfo::ElfInfo> {
     let real = path
         .canonicalize()
         .with_context(|| format!("resolve {}", path.display()))?;
-    let image = image_of_canonical(&real, sysroot)?;
+    let image = paths::image_of(&real, sysroot)?;
     elfinfo::ElfInfo::load(&real, image)
 }
 
@@ -275,12 +255,12 @@ fn symlink_alias(user_path: &Path, sysroot: &Path, dest: &str) -> Option<String>
     } else {
         std::env::current_dir().ok()?.join(user_path)
     };
-    let sys_norm = planner::normalize_lexical(&sys_c.to_string_lossy());
-    let norm = planner::normalize_lexical(&abs.to_string_lossy());
+    let sys_norm = paths::normalize_lexical(&sys_c.to_string_lossy());
+    let norm = paths::normalize_lexical(&abs.to_string_lossy());
     // Compare path components, not strings: `/opt/root` must not match
     // `/opt/rootfs`.
     let rel = Path::new(&norm).strip_prefix(Path::new(&sys_norm)).ok()?;
-    let image = planner::normalize_lexical(&format!("/{}", rel.to_string_lossy()));
+    let image = paths::normalize_lexical(&format!("/{}", rel.to_string_lossy()));
     if image == dest { None } else { Some(image) }
 }
 
@@ -491,7 +471,7 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
         .with_deep_search(!a.no_find_fallback);
     // Never let the deep search pick up files from the output tree itself.
     let out_abs = a.out.canonicalize().unwrap_or_else(|_| a.out.clone());
-    if let Ok(img) = image_of_canonical(&out_abs, &a.sysroot) {
+    if let Ok(img) = paths::image_of(&out_abs, &a.sysroot) {
         ctx.skip_deep_search_dir(&img);
     }
     let mut binaries = Vec::new();
@@ -499,7 +479,7 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
         let real = b
             .canonicalize()
             .with_context(|| format!("resolve {}", b.display()))?;
-        let image = image_of_canonical(&real, &a.sysroot)?;
+        let image = paths::image_of(&real, &a.sysroot)?;
         let alias_image = symlink_alias(b, &a.sysroot, &image);
         binaries.push(planner::BinaryRef {
             real_path: real,
@@ -511,12 +491,12 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
     let mut files = Vec::new();
     for f in &a.files {
         let (src, dest) = match f.split_once(':') {
-            Some((s, d)) => (s.to_string(), planner::normalize_dest(d)?),
+            Some((s, d)) => (s.to_string(), paths::normalize_dest(d)?),
             None => {
                 let real = Path::new(f)
                     .canonicalize()
                     .with_context(|| format!("resolve {f}"))?;
-                (f.clone(), image_of_canonical(&real, &a.sysroot)?)
+                (f.clone(), paths::image_of(&real, &a.sysroot)?)
             }
         };
         let real = Path::new(&src)
@@ -587,8 +567,7 @@ fn cmd_verify(root: &Path, no_live: bool, strict: bool) -> Result<()> {
     if !root.is_dir() {
         bail!("{} is not a directory", root.display());
     }
-    let conf_dirs =
-        ldconf::parse_ld_conf(&root, &root.join("etc/ld.so.conf"), 0).unwrap_or_default();
+    let mut tree_ctx = resolver::SearchContext::new(&root, None, false);
     let objects = collect_tree_objects(&root)?;
     if objects.is_empty() {
         bail!("no ELF objects found under {}", root.display());
@@ -596,9 +575,9 @@ fn cmd_verify(root: &Path, no_live: bool, strict: bool) -> Result<()> {
 
     let mut missing = 0usize;
     for obj in &objects {
-        for needed in &obj.needed {
-            if !resolvable_in_root(&root, needed, obj, &conf_dirs) {
-                eprintln!("missing: `{needed}` (required by {})", obj.dest);
+        for needed in &obj.info.needed {
+            if !resolvable_in_root(&mut tree_ctx, needed, obj) {
+                eprintln!("missing: `{needed}` (required by {})", obj.info.image_path);
                 missing += 1;
             }
         }
@@ -669,17 +648,7 @@ fn collect_tree_objects(root: &Path) -> Result<Vec<planner::PlannedObject>> {
                 } else {
                     Kind::Lib
                 };
-                out.push(planner::PlannedObject {
-                    dest: image,
-                    src: entry.path(),
-                    kind,
-                    machine: info.machine,
-                    needed: info.needed,
-                    rpath: info.rpath,
-                    runpath: info.runpath,
-                    interp: info.interp,
-                    flavor: info.flavor,
-                });
+                out.push(planner::PlannedObject { info, kind });
             }
         }
     }
@@ -738,10 +707,13 @@ fn apply_patches(out: &Path, plan: &mut planner::PackPlan) -> Result<()> {
                 // verification simulates the tree as it actually is and never
                 // overwrites an explicit --set-runpath value.
                 if let Ok(info) = elfinfo::ElfInfo::load(&dest, p.dest.clone())
-                    && let Some(obj) = plan.objects.iter_mut().find(|o| o.dest == p.dest)
+                    && let Some(obj) = plan
+                        .objects
+                        .iter_mut()
+                        .find(|o| o.info.image_path == p.dest)
                 {
-                    obj.rpath = info.rpath;
-                    obj.runpath = info.runpath;
+                    obj.info.rpath = info.rpath;
+                    obj.info.runpath = info.runpath;
                 }
             }
             Err(e) => errors.push(format!("runpath {}: {e}", p.dest)),
@@ -759,58 +731,15 @@ fn apply_patches(out: &Path, plan: &mut planner::PackPlan) -> Result<()> {
 // then run the real loader inside the assembled tree.
 // ---------------------------------------------------------------------------
 
-/// Simulate ld.so search inside the assembled tree rooted at `out`.
+/// Simulate ld.so search inside the assembled tree using the same resolver as
+/// planning. The context is rooted at `out`, with environment search, extra
+/// dirs and the deep fallback disabled.
 fn resolvable_in_root(
-    out: &Path,
+    ctx: &mut resolver::SearchContext,
     needed: &str,
     obj: &planner::PlannedObject,
-    conf_dirs: &[String],
 ) -> bool {
-    let obj_dir = match obj.dest.rfind('/') {
-        Some(0) => "/".to_string(),
-        Some(i) => obj.dest[..i].to_string(),
-        None => "/".to_string(),
-    };
-
-    // Follow symlinks: a dangling libfoo.so.1 alias must not count as a
-    // resolved dependency just because the link itself exists.
-    let host_has = |dir: &str| -> bool {
-        out.join(dir.trim_start_matches('/'))
-            .join(needed)
-            .metadata()
-            .is_ok_and(|m| m.is_file())
-    };
-
-    // path-like DT_NEEDED
-    if needed.contains('/') {
-        return out.join(needed.trim_start_matches('/')).is_file();
-    }
-
-    // 1. DT_RPATH chain, 2. DT_RUNPATH (with $ORIGIN = object's dest dir)
-    let mut scope_rpaths: Vec<String> = Vec::new();
-    if obj.runpath.is_none()
-        && let Some(rp) = &obj.rpath
-    {
-        scope_rpaths.extend(resolver::expand_path_list(rp, &obj_dir));
-    }
-    if let Some(rp) = &obj.runpath {
-        scope_rpaths.extend(resolver::expand_path_list(rp, &obj_dir));
-    }
-    if scope_rpaths.iter().any(|d| host_has(d)) {
-        return true;
-    }
-
-    // 3. ld.so.conf dirs of the target tree, 4. compiled-in defaults
-    let mut dirs: Vec<String> = conf_dirs.to_vec();
-    dirs.extend(elfinfo::default_dirs(
-        obj.machine,
-        elfinfo::LibcFlavor::Glibc,
-    ));
-    dirs.extend(elfinfo::default_dirs(
-        obj.machine,
-        elfinfo::LibcFlavor::Musl,
-    ));
-    dirs.iter().any(|d| host_has(d))
+    ctx.resolve(needed, &obj.info, None).is_some()
 }
 
 /// Target-tree resolution simulation, rpath repair, then the live loader run.
@@ -821,7 +750,7 @@ fn verify_tree(
     check: bool,
     strict_verify: bool,
 ) -> Result<()> {
-    let conf_dirs = ldconf::parse_ld_conf(out, &out.join("etc/ld.so.conf"), 0).unwrap_or_default();
+    let mut tree_ctx = resolver::SearchContext::new(out, None, false);
     let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
     let includes: std::collections::HashSet<&String> = opts.user_includes.iter().collect();
 
@@ -847,16 +776,12 @@ fn verify_tree(
     // 1. simulate + collect repairs: obj dest -> [(soname, search dir)]
     let mut repairs: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
     for obj in &plan.objects {
-        let obj_dir = match obj.dest.rfind('/') {
-            Some(0) => "/".to_string(),
-            Some(i) => obj.dest[..i].to_string(),
-            None => "/".to_string(),
-        };
-        for needed in &obj.needed {
+        let obj_dir = paths::dir_of(&obj.info.image_path).to_string();
+        for needed in &obj.info.needed {
             if excludes.contains(&needed) && !includes.contains(&needed) {
                 continue;
             }
-            if resolvable_in_root(out, needed, obj, &conf_dirs) {
+            if resolvable_in_root(&mut tree_ctx, needed, obj) {
                 continue;
             }
             // An explicit --set-runpath is authoritative: never silently
@@ -866,7 +791,7 @@ fn verify_tree(
                     "`{needed}` (required by {}) does not resolve via the explicit \
                      --set-runpath value; add the library directory to the value or \
                      drop --set-runpath",
-                    obj.dest
+                    obj.info.image_path
                 );
                 if check {
                     bail!("verification failed: {msg}");
@@ -874,15 +799,10 @@ fn verify_tree(
                 eprintln!("warning: {msg}");
                 continue;
             }
-            let dir =
-                copied_by_name
-                    .get(needed)
-                    .and_then(|v| v.first())
-                    .map(|d| match d.rfind('/') {
-                        Some(0) => "/".to_string(),
-                        Some(i) => d[..i].to_string(),
-                        None => "/".to_string(),
-                    });
+            let dir = copied_by_name
+                .get(needed)
+                .and_then(|v| v.first())
+                .map(|d| paths::dir_of(d).to_string());
             match dir {
                 // lib sits next to the object: $ORIGIN covers it
                 Some(d) => {
@@ -891,7 +811,7 @@ fn verify_tree(
                     } else {
                         d
                     };
-                    let e = repairs.entry(obj.dest.clone()).or_default();
+                    let e = repairs.entry(obj.info.image_path.clone()).or_default();
                     if !e.iter().any(|(n, _)| n == needed) {
                         e.push((needed.clone(), v));
                     }
@@ -903,7 +823,7 @@ fn verify_tree(
                          runtime (ld.so.cache, LD_LIBRARY_PATH, custom prefix), pass \
                          `--ld-library-path DIR`, `--sysroot DIR` or copy it explicitly \
                          with `--file SRC[:DEST]`",
-                        obj.dest
+                        obj.info.image_path
                     );
                     if check {
                         bail!("verification failed: {msg}");
@@ -925,9 +845,9 @@ fn verify_tree(
             let obj = plan
                 .objects
                 .iter()
-                .find(|o| &o.dest == obj_dest)
+                .find(|o| &o.info.image_path == obj_dest)
                 .ok_or_else(|| anyhow::anyhow!("internal: repair target {obj_dest} not in plan"))?;
-            let existing = obj.runpath.as_ref().or(obj.rpath.as_ref());
+            let existing = obj.info.runpath.as_ref().or(obj.info.rpath.as_ref());
             let mut parts: Vec<String> = existing
                 .map(|e| {
                     e.split(':')
@@ -967,22 +887,22 @@ fn verify_tree(
                         dest: obj_dest.clone(),
                         kind: obj.kind,
                         new_runpath: Some(new_value.clone()),
-                        old_runpath: obj.runpath.clone().or(obj.rpath.clone()),
+                        old_runpath: obj.info.runpath.clone().or(obj.info.rpath.clone()),
                     });
                     // update in-memory object so the next simulation sees it
                     let o = plan
                         .objects
                         .iter_mut()
-                        .find(|o| &o.dest == obj_dest)
+                        .find(|o| &o.info.image_path == obj_dest)
                         .ok_or_else(|| {
                             anyhow::anyhow!("internal: repair target {obj_dest} not in plan")
                         })?;
-                    if o.runpath.is_some() {
-                        o.runpath = Some(new_value);
-                    } else if o.rpath.is_some() {
-                        o.rpath = Some(new_value);
+                    if o.info.runpath.is_some() {
+                        o.info.runpath = Some(new_value);
+                    } else if o.info.rpath.is_some() {
+                        o.info.rpath = Some(new_value);
                     } else {
-                        o.runpath = Some(new_value);
+                        o.info.runpath = Some(new_value);
                     }
                 }
                 Err(err) => {
@@ -1027,14 +947,14 @@ fn verify_tree(
     // 3. re-simulate to be sure
     let mut unresolved = 0usize;
     for obj in &plan.objects {
-        for needed in &obj.needed {
+        for needed in &obj.info.needed {
             if excludes.contains(&needed) && !includes.contains(&needed) {
                 continue;
             }
-            if !resolvable_in_root(out, needed, obj, &conf_dirs) {
+            if !resolvable_in_root(&mut tree_ctx, needed, obj) {
                 let msg = format!(
                     "`{needed}` (required by {}) does not resolve inside the target tree",
-                    obj.dest
+                    obj.info.image_path
                 );
                 if check {
                     bail!("verification failed: {msg}");
@@ -1068,7 +988,7 @@ fn link_into_default_dir(
     soname: &str,
     lib_dest: &str,
 ) -> Result<Option<(String, String)>> {
-    let defaults = elfinfo::default_dirs(obj.machine, obj.flavor);
+    let defaults = elfinfo::default_dirs(obj.info.machine, obj.info.flavor);
     if defaults.is_empty() {
         return Ok(None);
     }
@@ -1101,7 +1021,7 @@ fn link_into_default_dir(
     if dest_host.symlink_metadata().is_ok() {
         std::fs::remove_file(&dest_host)?;
     }
-    let rel = copier::relative_to(&dir_real, &target_real);
+    let rel = paths::relative_to(&dir_real, &target_real);
     std::os::unix::fs::symlink(&rel, &dest_host)
         .with_context(|| format!("symlink {} -> {}", dest_host.display(), rel))?;
     Ok(Some((
@@ -1113,15 +1033,18 @@ fn link_into_default_dir(
 fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: bool) -> Result<()> {
     let is_root = uid0();
     for obj in objects.iter().filter(|o| o.kind == Kind::Binary) {
-        let Some(interp) = &obj.interp else {
-            println!("verify {}: static binary, nothing to check", obj.dest);
+        let Some(interp) = &obj.info.interp else {
+            println!(
+                "verify {}: static binary, nothing to check",
+                obj.info.image_path
+            );
             continue;
         };
         let is_musl = interp.contains("musl");
         if is_musl {
             println!(
                 "verify {}: musl loader does not support --list, skipped (static simulation passed)",
-                obj.dest
+                obj.info.image_path
             );
             continue;
         }
@@ -1135,7 +1058,7 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
             let c_root = std::ffi::CString::new(root.as_os_str().as_bytes())
                 .context("chroot path contains a NUL byte")?;
             let mut cmd = std::process::Command::new(interp);
-            cmd.arg("--list").arg(&obj.dest);
+            cmd.arg("--list").arg(&obj.info.image_path);
             // The child must not inherit build-time search paths: it verifies
             // the tree, not the environment ldking itself was started with.
             cmd.env_remove("LD_LIBRARY_PATH");
@@ -1156,11 +1079,11 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
         } else {
             let mut cmd = std::process::Command::new(out.join(interp.trim_start_matches('/')));
             cmd.arg("--list")
-                .arg(out.join(obj.dest.trim_start_matches('/')))
+                .arg(out.join(obj.info.image_path.trim_start_matches('/')))
                 .env_remove("LD_LIBRARY_PATH");
             (cmd.output(), "approximate (no chroot)")
         };
-        println!("verify ({label}): {interp} --list {}", obj.dest);
+        println!("verify ({label}): {interp} --list {}", obj.info.image_path);
         match cmd {
             Ok(o) => {
                 let out_text = format!(
@@ -1183,28 +1106,28 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
                     if is_root || strict_verify {
                         bail!(
                             "verification failed for {} (loader reported missing libraries)",
-                            obj.dest
+                            obj.info.image_path
                         );
                     }
                     eprintln!(
                         "warning: approximate verification for {} reports missing libraries; \
                          run as root for the exact chroot check, or pass --strict-verify \
                          to fail (the in-tree simulation passed)",
-                        obj.dest
+                        obj.info.image_path
                     );
                 }
                 if !o.status.success() {
                     if is_root || strict_verify {
                         bail!(
                             "verification failed for {}: loader exited with {}",
-                            obj.dest,
+                            obj.info.image_path,
                             o.status
                         );
                     }
                     eprintln!(
                         "warning: approximate verification for {} exited with {} \
                          (run as root for the exact chroot check, or pass --strict-verify)",
-                        obj.dest, o.status
+                        obj.info.image_path, o.status
                     );
                 }
             }
@@ -1214,11 +1137,11 @@ fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: boo
             // let the strict in-tree simulation stand.
             Err(e) => {
                 if strict_verify {
-                    bail!("verification failed for {}: {e}", obj.dest);
+                    bail!("verification failed for {}: {e}", obj.info.image_path);
                 }
                 eprintln!(
                     "warning: could not live-check {}: {e} (the in-tree simulation passed)",
-                    obj.dest
+                    obj.info.image_path
                 );
             }
         }
@@ -1329,8 +1252,8 @@ fn write_manifest(
     for (i, o) in bins.iter().enumerate() {
         s.push_str(&format!(
             "    {{\"src\": \"{}\", \"dest\": \"{}\"}}{}\n",
-            json_escape(&o.src.display().to_string()),
-            json_escape(&o.dest),
+            json_escape(&o.info.real_path.display().to_string()),
+            json_escape(&o.info.image_path),
             if i + 1 < bins.len() { "," } else { "" }
         ));
     }
@@ -1416,15 +1339,19 @@ mod guard_tests {
 
     fn test_object(dest: &str, flavor: elfinfo::LibcFlavor) -> planner::PlannedObject {
         planner::PlannedObject {
-            dest: dest.to_string(),
-            src: PathBuf::from("/bin/true"),
+            info: elfinfo::ElfInfo {
+                real_path: PathBuf::from("/bin/true"),
+                image_path: dest.to_string(),
+                machine: 62,
+                flavor,
+                interp: Some("/lib/ld-musl-x86_64.so.1".to_string()),
+                needed: Vec::new(),
+                rpath: None,
+                runpath: None,
+                soname: None,
+                verneed: Vec::new(),
+            },
             kind: Kind::Binary,
-            machine: 62,
-            needed: Vec::new(),
-            rpath: None,
-            runpath: None,
-            interp: Some("/lib/ld-musl-x86_64.so.1".to_string()),
-            flavor,
         }
     }
 

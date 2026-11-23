@@ -1,3 +1,4 @@
+use crate::paths::relative_to;
 use crate::planner::PlanItem;
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -138,28 +139,4 @@ fn create_file(root: &Path, item: &PlanItem) -> Result<()> {
     fs::copy(src, &dest)
         .with_context(|| format!("copy {} -> {}", src.display(), dest.display()))?;
     Ok(())
-}
-
-/// Relative path from `from_dir` to `to` (both absolute), e.g.
-/// (`/out/lib64`, `/out/usr/lib/x.so`) -> `../usr/lib/x.so`.
-pub(crate) fn relative_to(from_dir: &Path, to: &Path) -> String {
-    use std::path::Component;
-    let fc: Vec<Component> = from_dir.components().collect();
-    let tc: Vec<Component> = to.components().collect();
-    let mut i = 0;
-    while i < fc.len() && i < tc.len() && fc[i] == tc[i] {
-        i += 1;
-    }
-    let mut parts: Vec<String> = Vec::new();
-    for _ in i..fc.len() {
-        parts.push("..".into());
-    }
-    for comp in &tc[i..] {
-        parts.push(comp.as_os_str().to_string_lossy().into_owned());
-    }
-    if parts.is_empty() {
-        ".".into()
-    } else {
-        parts.join("/")
-    }
 }

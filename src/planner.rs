@@ -1,4 +1,5 @@
 use crate::elfinfo::ElfInfo;
+use crate::paths::{dir_of, image_of, normalize_lexical};
 use crate::resolver::SearchContext;
 use anyhow::{Context, Result, bail};
 use std::collections::{HashSet, VecDeque};
@@ -35,15 +36,8 @@ pub struct ObjectPatch {
 /// resolution simulation, rpath repair and the manifest.
 #[derive(Debug, Clone)]
 pub struct PlannedObject {
-    pub dest: String,
-    pub src: PathBuf,
+    pub info: ElfInfo,
     pub kind: Kind,
-    pub machine: u16,
-    pub needed: Vec<String>,
-    pub rpath: Option<String>,
-    pub runpath: Option<String>,
-    pub interp: Option<String>,
-    pub flavor: crate::elfinfo::LibcFlavor,
 }
 
 pub struct PackPlan {
@@ -235,15 +229,8 @@ pub fn build_plan(
         }
 
         plan.objects.push(PlannedObject {
-            dest: dest.clone(),
-            src: e.real.clone(),
+            info: info.clone(),
             kind: e.kind,
-            machine: info.machine,
-            needed: info.needed.clone(),
-            rpath: info.rpath.clone(),
-            runpath: info.runpath.clone(),
-            interp: info.interp.clone(),
-            flavor: info.flavor,
         });
 
         let exec = if e.kind == Kind::Binary {
@@ -285,7 +272,7 @@ pub fn build_plan(
     // Drop patch entries for objects that were deduplicated away.
     let copied: HashSet<&String> = plan.items.iter().map(|it| &it.dest).collect();
     plan.patches.retain(|p| copied.contains(&p.dest));
-    plan.objects.retain(|o| copied.contains(&o.dest));
+    plan.objects.retain(|o| copied.contains(&o.info.image_path));
 
     Ok(plan)
 }
@@ -382,96 +369,8 @@ fn enqueue_chain(
         cur = if target.is_absolute() {
             normalize_lexical(&target.to_string_lossy())
         } else {
-            let parent = match cur.rfind('/') {
-                Some(0) => "/".to_string(),
-                Some(i) => cur[..i].to_string(),
-                None => "/".to_string(),
-            };
-            normalize_lexical(&format!("{}/{}", parent, target.to_string_lossy()))
+            normalize_lexical(&format!("{}/{}", dir_of(&cur), target.to_string_lossy()))
         };
     }
     Ok(())
-}
-
-/// Lexically resolve `.` and `..` in an absolute path.
-pub fn normalize_lexical(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in path.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
-    }
-    format!("/{}", parts.join("/"))
-}
-
-/// Normalize a user-supplied destination into an image path and refuse
-/// anything that would escape the output root. Relative paths are interpreted
-/// as image paths (`opt/x` -> `/opt/x`), `.` components are dropped and `..`
-/// is only allowed when it stays inside the tree.
-pub fn normalize_dest(dest: &str) -> Result<String> {
-    if dest.is_empty() {
-        bail!("destination must not be empty");
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for comp in dest.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                if parts.pop().is_none() {
-                    bail!("destination `{dest}` escapes the output directory");
-                }
-            }
-            c => parts.push(c),
-        }
-    }
-    if parts.is_empty() {
-        bail!("destination `{dest}` resolves to the output directory itself");
-    }
-    Ok(format!("/{}", parts.join("/")))
-}
-
-pub fn image_of(real: &Path, sysroot: &Path) -> Result<String> {
-    match real.strip_prefix(sysroot) {
-        Ok(rel) => {
-            let rel = rel.to_string_lossy();
-            if rel.is_empty() {
-                Ok("/".into())
-            } else {
-                Ok(format!("/{rel}"))
-            }
-        }
-        Err(_) => bail!(
-            "path {} is outside sysroot {}",
-            real.display(),
-            sysroot.display()
-        ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_dest;
-
-    #[test]
-    fn normalizes_safe_destinations() {
-        assert_eq!(normalize_dest("/opt/app/conf").unwrap(), "/opt/app/conf");
-        assert_eq!(normalize_dest("opt/app/conf").unwrap(), "/opt/app/conf");
-        assert_eq!(normalize_dest("/opt/./app//conf").unwrap(), "/opt/app/conf");
-        assert_eq!(normalize_dest("/opt/app/../conf").unwrap(), "/opt/conf");
-        assert_eq!(normalize_dest("/a/b/../../c").unwrap(), "/c");
-    }
-
-    #[test]
-    fn rejects_escaping_destinations() {
-        for bad in ["", "/", "/..", "../../x", "/a/../../x", "a/../../../x"] {
-            assert!(
-                normalize_dest(bad).is_err(),
-                "destination {bad:?} must be rejected"
-            );
-        }
-    }
 }

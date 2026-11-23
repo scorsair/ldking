@@ -215,11 +215,7 @@ impl ElfInfo {
     }
 
     pub fn dir(&self) -> &str {
-        match self.image_path.rfind('/') {
-            Some(0) => "/",
-            Some(i) => &self.image_path[..i],
-            None => "/",
-        }
+        crate::paths::dir_of(&self.image_path)
     }
 }
 

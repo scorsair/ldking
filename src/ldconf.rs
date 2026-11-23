@@ -51,17 +51,9 @@ pub fn parse_ld_conf(sysroot: &Path, path: &Path, depth: usize) -> Result<Vec<St
             }
             continue;
         }
-        dirs.push(make_abs(line));
+        dirs.push(crate::paths::make_abs(line));
     }
     Ok(dirs)
-}
-
-fn make_abs(p: &str) -> String {
-    if p.starts_with('/') {
-        p.to_string()
-    } else {
-        format!("/{p}")
-    }
 }
 
 /// Minimal glob supporting `*` and `?` via a hand-rolled matcher over
