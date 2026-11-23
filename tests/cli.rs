@@ -1510,3 +1510,51 @@ fn manifest_has_schema_and_options() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_file(&manifest);
 }
+
+/// --exclude/--include accept several values after one flag.
+#[test]
+fn exclude_accepts_multiple_values() {
+    let root = unique_dir("multi-exclude");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        "/bin/true",
+        "-o",
+        root.to_str().unwrap(),
+        "--exclude",
+        "libfoo.so",
+        "libbar.so",
+        "--dry-run",
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("dry run"), "stdout:\n{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// In-place patching is atomic and keeps the file mode.
+#[test]
+fn patch_preserves_permissions() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let fix = build_fixture_rpath("patch-mode", "/opt/original/path");
+    std::fs::set_permissions(&fix.main, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+    let out = Command::new(ldking())
+        .args(["patch", fix.main.to_str().unwrap(), "--runpath", "/opt/new"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "patch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = std::fs::metadata(&fix.main).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750, "mode changed to {mode:o}");
+    assert!(show(&fix.main).contains("/opt/new"));
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+}

@@ -76,11 +76,13 @@ enum Command {
         /// Colon-separated extra library search dirs (like LD_LIBRARY_PATH)
         #[arg(long, value_name = "DIRS")]
         ld_library_path: Option<String>,
-        /// Never copy a library with this soname
-        #[arg(long = "exclude", value_name = "SONAME")]
+        /// Never copy a library with this soname; list several values or
+        /// repeat the flag
+        #[arg(long = "exclude", value_name = "SONAME", num_args = 1..)]
         exclude: Vec<String>,
-        /// Copy this soname even when excluded (overrides --exclude)
-        #[arg(long = "include", value_name = "SONAME")]
+        /// Cancel --exclude for this soname (it does not add dependencies);
+        /// list several values or repeat the flag
+        #[arg(long = "include", value_name = "SONAME", num_args = 1..)]
         include: Vec<String>,
         /// Explicit override: set this RUNPATH on every dynamically linked
         /// binary. The value is authoritative: verification fails instead of
@@ -273,9 +275,12 @@ fn symlink_alias(user_path: &Path, sysroot: &Path, dest: &str) -> Option<String>
     } else {
         std::env::current_dir().ok()?.join(user_path)
     };
+    let sys_norm = planner::normalize_lexical(&sys_c.to_string_lossy());
     let norm = planner::normalize_lexical(&abs.to_string_lossy());
-    let rel = norm.strip_prefix(sys_c.to_string_lossy().as_ref())?;
-    let image = planner::normalize_lexical(&format!("/{rel}"));
+    // Compare path components, not strings: `/opt/root` must not match
+    // `/opt/rootfs`.
+    let rel = Path::new(&norm).strip_prefix(Path::new(&sys_norm)).ok()?;
+    let image = planner::normalize_lexical(&format!("/{}", rel.to_string_lossy()));
     if image == dest { None } else { Some(image) }
 }
 
@@ -354,6 +359,34 @@ fn walk_tree(
     }
 }
 
+/// Atomically replace a file's contents, preserving its mode. A crash during
+/// in-place ELF surgery must not leave a truncated binary behind.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ldking".to_string());
+    let tmp = parent.join(format!(".{name}.ldking-{}", std::process::id()));
+    let perms = std::fs::metadata(path)?.permissions();
+    let result = (|| -> Result<()> {
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        f.write_all(bytes)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        f.sync_all().ok();
+        std::fs::set_permissions(&tmp, perms)?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn cmd_patch(
     path: &Path,
     runpath: Option<String>,
@@ -380,9 +413,7 @@ fn cmd_patch(
             println!("written: {}", out.display());
         }
         None => {
-            let perms = std::fs::metadata(path)?.permissions();
-            std::fs::write(path, &bytes).with_context(|| format!("write {}", path.display()))?;
-            std::fs::set_permissions(path, perms)?;
+            write_atomic(path, &bytes)?;
             println!("patched in place: {}", path.display());
         }
     }
@@ -647,6 +678,7 @@ fn collect_tree_objects(root: &Path) -> Result<Vec<planner::PlannedObject>> {
                     rpath: info.rpath,
                     runpath: info.runpath,
                     interp: info.interp,
+                    flavor: info.flavor,
                 });
             }
         }
@@ -701,10 +733,7 @@ fn apply_patches(out: &Path, plan: &mut planner::PackPlan) -> Result<()> {
         match outcome {
             Ok(o) => {
                 println!("patched {} runpath -> {} ({})", p.dest, rp, o.describe());
-                let perms = std::fs::metadata(&dest)?.permissions();
-                std::fs::write(&dest, &bytes)
-                    .with_context(|| format!("write {}", dest.display()))?;
-                std::fs::set_permissions(&dest, perms)?;
+                write_atomic(&dest, &bytes)?;
                 // Keep the in-memory object in sync with the file on disk so
                 // verification simulates the tree as it actually is and never
                 // overwrites an explicit --set-runpath value.
@@ -715,14 +744,7 @@ fn apply_patches(out: &Path, plan: &mut planner::PackPlan) -> Result<()> {
                     obj.runpath = info.runpath;
                 }
             }
-            Err(e) => {
-                let msg = format!("runpath {}: {e}", p.dest);
-                if p.optional {
-                    println!("warning: {msg}");
-                } else {
-                    errors.push(msg);
-                }
-            }
+            Err(e) => errors.push(format!("runpath {}: {e}", p.dest)),
         }
     }
     if !errors.is_empty() {
@@ -934,10 +956,7 @@ fn verify_tree(
                 std::fs::read(&host).with_context(|| format!("read {}", host.display()))?;
             match patcher::set_runpath(&mut bytes, &new_value) {
                 Ok(outcome) => {
-                    let perms = std::fs::metadata(&host)?.permissions();
-                    std::fs::write(&host, &bytes)
-                        .with_context(|| format!("write {}", host.display()))?;
-                    std::fs::set_permissions(&host, perms)?;
+                    write_atomic(&host, &bytes)?;
                     println!(
                         "  ~ {} runpath: {} ({})",
                         obj_dest,
@@ -949,7 +968,6 @@ fn verify_tree(
                         kind: obj.kind,
                         new_runpath: Some(new_value.clone()),
                         old_runpath: obj.runpath.clone().or(obj.rpath.clone()),
-                        optional: false,
                     });
                     // update in-memory object so the next simulation sees it
                     let o = plan
@@ -1050,7 +1068,7 @@ fn link_into_default_dir(
     soname: &str,
     lib_dest: &str,
 ) -> Result<Option<(String, String)>> {
-    let defaults = elfinfo::default_dirs(obj.machine, elfinfo::LibcFlavor::Glibc);
+    let defaults = elfinfo::default_dirs(obj.machine, obj.flavor);
     if defaults.is_empty() {
         return Ok(None);
     }
@@ -1388,21 +1406,69 @@ fn write_manifest(
 }
 
 fn uid0() -> bool {
-    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
-        for line in s.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(uid) = rest.split_whitespace().next()
-            {
-                return uid == "0";
-            }
-        }
-    }
-    false
+    // geteuid works without /proc (distroless, scratch-based build steps).
+    unsafe { libc::geteuid() == 0 }
 }
 
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+
+    fn test_object(dest: &str, flavor: elfinfo::LibcFlavor) -> planner::PlannedObject {
+        planner::PlannedObject {
+            dest: dest.to_string(),
+            src: PathBuf::from("/bin/true"),
+            kind: Kind::Binary,
+            machine: 62,
+            needed: Vec::new(),
+            rpath: None,
+            runpath: None,
+            interp: Some("/lib/ld-musl-x86_64.so.1".to_string()),
+            flavor,
+        }
+    }
+
+    #[test]
+    fn musl_fallback_uses_musl_default_dirs() {
+        let root =
+            std::env::temp_dir().join(format!("ldking-musl-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("opt/lib")).unwrap();
+        std::fs::write(root.join("opt/lib/libz.so"), b"x").unwrap();
+
+        let obj = test_object("/usr/bin/prog", elfinfo::LibcFlavor::Musl);
+        let (dest, target) = link_into_default_dir(&root, &obj, "libz.so", "/opt/lib/libz.so")
+            .unwrap()
+            .expect("musl fallback link");
+        assert!(
+            dest == "/lib/libz.so" || dest == "/usr/lib/libz.so",
+            "musl must not use a glibc multiarch dir: {dest}"
+        );
+        assert_eq!(target, "/opt/lib/libz.so");
+        assert!(root.join(dest.trim_start_matches('/')).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sysroot_prefix_is_matched_by_components() {
+        let dest = "/sub/real";
+        assert_eq!(
+            symlink_alias(Path::new("/srv/root/sub/bin"), Path::new("/srv/root"), dest),
+            Some("/sub/bin".to_string())
+        );
+        assert_eq!(
+            symlink_alias(Path::new("/srv/rootx/bin"), Path::new("/srv/root"), dest),
+            None,
+            "a sibling with the same string prefix must not match"
+        );
+    }
+
+    #[test]
+    fn json_escaping_covers_control_characters() {
+        assert_eq!(json_escape("a\"b\\c\nd\te"), "a\\\"b\\\\c\\nd\\te");
+        assert_eq!(json_escape("\u{1}"), "\\u0001");
+    }
 
     #[test]
     fn output_inside_sysroot_is_rejected() {

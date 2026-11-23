@@ -52,8 +52,6 @@ pub enum RunpathPatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PatchResult {
     pub patch: RunpathPatch,
-    /// DT_RUNPATH was converted to DT_RPATH.
-    pub rpath_converted: bool,
     /// DF_1_ORIGIN was set in DT_FLAGS_1 (makes `$ORIGIN` work in
     /// secure-execution mode, e.g. setuid transitions).
     pub origin_flag: bool,
@@ -67,11 +65,7 @@ impl PatchResult {
             RunpathPatch::RewrittenToFreeSpace => "rewritten into free dynstr space",
             RunpathPatch::AddedEntry => "added dynamic entry",
         };
-        let mut s = if self.rpath_converted {
-            format!("{base} (DT_RUNPATH converted to inherited DT_RPATH)")
-        } else {
-            base.to_string()
-        };
+        let mut s = base.to_string();
         if self.origin_flag {
             s.push_str(" + DF_1_ORIGIN");
         }
@@ -210,11 +204,30 @@ fn build_plan(bytes: &[u8]) -> Result<DynPlan> {
             add_ref(sym.st_name as u64);
         }
     }
+    let mut ver_refs_found = false;
     for r in verneed_refs(&elf, bytes) {
+        ver_refs_found = true;
         add_ref(r as u64);
     }
     for r in verdef_refs(&elf, bytes) {
+        ver_refs_found = true;
         add_ref(r as u64);
+    }
+    // Stripped objects keep DT_VERNEED/DT_VERDEF in the dynamic section but
+    // lose the section headers that describe their strings. Protect the whole
+    // dynstr instead of risking a version-name overwrite; the repair then
+    // falls back to a default-dir symlink when a longer value is needed.
+    let has_dynamic_ver = entries.iter().any(|&(_, tag, _)| {
+        matches!(
+            tag,
+            goblin::elf::dynamic::DT_VERNEED
+                | goblin::elf::dynamic::DT_VERDEF
+                | goblin::elf::dynamic::DT_VERNEEDNUM
+                | goblin::elf::dynamic::DT_VERDEFNUM
+        )
+    });
+    if has_dynamic_ver && !ver_refs_found {
+        intervals.push((0, str_sz));
     }
     intervals.push((0, 1)); // offset 0 is the empty string
 
@@ -395,24 +408,17 @@ fn find_free_region(
     None
 }
 
-fn set_dyn_path(bytes: &mut [u8], value: &str, prefer_rpath: bool) -> Result<PatchResult> {
+fn set_dyn_path(bytes: &mut [u8], value: &str) -> Result<PatchResult> {
     if value.is_empty() {
         bail!("runpath value must not be empty");
     }
-    let mut plan = build_plan(bytes)?;
+    let plan = build_plan(bytes)?;
     let new_len = value.len() + 1;
 
-    if let Some(idx) = plan.rpath.or(plan.runpath) {
-        let (entry_off, tag, d_val) = plan.entries[idx];
-        let mut converted = false;
-
-        // Convert DT_RUNPATH to DT_RPATH: RPATH of the executable is searched
-        // for transitive dependencies, so bundled libs stay unpatched.
-        if prefer_rpath && tag == DT_RUNPATH {
-            write_entry(bytes, &plan, entry_off, DT_RPATH, d_val)?;
-            plan.entries[idx].1 = DT_RPATH;
-            converted = true;
-        }
+    // The dynamic linker ignores DT_RPATH when DT_RUNPATH is present, so
+    // always edit the effective tag.
+    if let Some(idx) = plan.runpath.or(plan.rpath) {
+        let (entry_off, _tag, d_val) = plan.entries[idx];
 
         let str_end = plan
             .str_off
@@ -433,11 +439,11 @@ fn set_dyn_path(bytes: &mut [u8], value: &str, prefer_rpath: bool) -> Result<Pat
         let old_end = old_off + old_len;
         let old_str = String::from_utf8_lossy(&bytes[old_off..old_end - 1]).into_owned();
         if old_str == value {
-            return finish(bytes, RunpathPatch::Unchanged, converted, value);
+            return finish(bytes, RunpathPatch::Unchanged, value);
         }
         if new_len <= old_len {
             write_dynstr(bytes, old_off, value, old_end)?;
-            return finish(bytes, RunpathPatch::ReplacedInPlace, converted, value);
+            return finish(bytes, RunpathPatch::ReplacedInPlace, value);
         }
         // New value longer than the old one: look for free dynstr space.
         let iv = (d_val as usize, old_end - plan.str_off);
@@ -450,7 +456,7 @@ fn set_dyn_path(bytes: &mut [u8], value: &str, prefer_rpath: bool) -> Result<Pat
                 plan.entries[idx].1,
                 (pos - plan.str_off) as u64,
             )?;
-            return finish(bytes, RunpathPatch::RewrittenToFreeSpace, converted, value);
+            return finish(bytes, RunpathPatch::RewrittenToFreeSpace, value);
         }
         bail!(
             "new rpath ({new_len} bytes) does not fit: old string is {old_len} bytes and dynstr \
@@ -470,16 +476,15 @@ fn set_dyn_path(bytes: &mut [u8], value: &str, prefer_rpath: bool) -> Result<Pat
     }
     if let Some((pos, cap)) = find_free_region(bytes, &plan, new_len, None) {
         let (entry_file_off, _, _) = plan.entries[first_null];
-        let tag = if prefer_rpath { DT_RPATH } else { DT_RUNPATH };
         write_dynstr(bytes, pos, value, cap)?;
         write_entry(
             bytes,
             &plan,
             entry_file_off,
-            tag,
+            DT_RUNPATH,
             (pos - plan.str_off) as u64,
         )?;
-        return finish(bytes, RunpathPatch::AddedEntry, false, value);
+        return finish(bytes, RunpathPatch::AddedEntry, value);
     }
     bail!(
         "cannot add DT_R[UN]PATH: dynstr has no free region of {} bytes; \
@@ -491,22 +496,13 @@ fn set_dyn_path(bytes: &mut [u8], value: &str, prefer_rpath: bool) -> Result<Pat
 /// Post-mutation hook: when the new R[UN]PATH uses `$ORIGIN`, make sure the
 /// DF_1_ORIGIN flag is set in DT_FLAGS_1 so the token also expands in
 /// secure-execution mode.
-fn finish(
-    bytes: &mut [u8],
-    patch: RunpathPatch,
-    converted: bool,
-    value: &str,
-) -> Result<PatchResult> {
+fn finish(bytes: &mut [u8], patch: RunpathPatch, value: &str) -> Result<PatchResult> {
     let origin_flag = if value.contains("$ORIGIN") || value.contains("${ORIGIN}") {
         ensure_origin_flag(bytes)?
     } else {
         false
     };
-    Ok(PatchResult {
-        patch,
-        rpath_converted: converted,
-        origin_flag,
-    })
+    Ok(PatchResult { patch, origin_flag })
 }
 
 fn ensure_origin_flag(bytes: &mut [u8]) -> Result<bool> {
@@ -533,7 +529,7 @@ fn ensure_origin_flag(bytes: &mut [u8]) -> Result<bool> {
 /// Set DT_RUNPATH (or rewrite the DT_RPATH string) to `value` using in-place
 /// file surgery only.
 pub fn set_runpath(bytes: &mut [u8], value: &str) -> Result<PatchResult> {
-    set_dyn_path(bytes, value, false)
+    set_dyn_path(bytes, value)
 }
 
 /// Rewrite PT_INTERP in place (new path must not be longer than the old one).
@@ -570,6 +566,12 @@ pub fn set_interp(bytes: &mut [u8], value: &str) -> Result<()> {
 #[cfg(test)]
 mod synthetic_tests {
     use super::*;
+
+    fn dyn_string(elf: &Elf, tag: u64) -> Option<String> {
+        let dynamic = elf.dynamic.as_ref()?;
+        let val = dynamic.dyns.iter().find(|d| d.d_tag == tag)?.d_val;
+        elf.dynstrtab.get_at(val as usize).map(str::to_string)
+    }
 
     /// Assemble a minimal ELF64 dynamic object whose dynstr is laid out as
     /// `[ref][zero hole][ref]` — the hole sits *before* another referenced
@@ -643,6 +645,46 @@ mod synthetic_tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn runpath_wins_over_rpath_when_both_exist() {
+        let mut f = build_synthetic();
+        let dyn_off = 176 + 42;
+        // entry 3: DT_RPATH -> "libc.so.6" (offset 1)
+        let o3 = dyn_off + 3 * 16;
+        f[o3..o3 + 8].copy_from_slice(&DT_RPATH.to_le_bytes());
+        f[o3 + 8..o3 + 16].copy_from_slice(&1u64.to_le_bytes());
+        // entry 4: DT_RUNPATH -> "GLIBC_2.34" (offset 31); entry 5 stays NULL
+        let o4 = dyn_off + 4 * 16;
+        f[o4..o4 + 8].copy_from_slice(&DT_RUNPATH.to_le_bytes());
+        f[o4 + 8..o4 + 16].copy_from_slice(&31u64.to_le_bytes());
+
+        set_runpath(&mut f, "/x").unwrap();
+        let elf = Elf::parse(&f).unwrap();
+        assert_eq!(dyn_string(&elf, DT_RUNPATH).as_deref(), Some("/x"));
+        assert_eq!(dyn_string(&elf, DT_RPATH).as_deref(), Some("libc.so.6"));
+    }
+
+    #[test]
+    fn stripped_version_info_protects_the_whole_dynstr() {
+        let mut f = build_synthetic();
+        let dyn_off = 176 + 42;
+        // entry 3: existing DT_RUNPATH -> "libc.so.6" (offset 1)
+        let o3 = dyn_off + 3 * 16;
+        f[o3..o3 + 8].copy_from_slice(&DT_RUNPATH.to_le_bytes());
+        f[o3 + 8..o3 + 16].copy_from_slice(&1u64.to_le_bytes());
+        // entry 5 (spare NULL) -> DT_VERNEED, with no section headers present
+        let o = dyn_off + 5 * 16;
+        f[o..o + 8].copy_from_slice(&goblin::elf::dynamic::DT_VERNEED.to_le_bytes());
+
+        // The 11-byte hole would otherwise fit, but version strings are not
+        // described by section headers here, so no free region may be used.
+        let err = set_runpath(&mut f, "$ORIGIN/very/long").unwrap_err();
+        assert!(
+            format!("{err}").contains("no free space"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

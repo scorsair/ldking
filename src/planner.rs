@@ -29,8 +29,6 @@ pub struct ObjectPatch {
     pub kind: Kind,
     pub new_runpath: Option<String>,
     pub old_runpath: Option<String>,
-    /// Patch failure is fatal (explicit user request).
-    pub optional: bool,
 }
 
 /// Every regular ELF object copied by the plan — used for target-tree
@@ -45,13 +43,13 @@ pub struct PlannedObject {
     pub rpath: Option<String>,
     pub runpath: Option<String>,
     pub interp: Option<String>,
+    pub flavor: crate::elfinfo::LibcFlavor,
 }
 
 pub struct PackPlan {
     pub items: Vec<PlanItem>,
     pub patches: Vec<ObjectPatch>,
     pub objects: Vec<PlannedObject>,
-    pub binaries_dest: Vec<String>,
     pub warnings: Vec<String>,
     /// Highest GLIBC_x.y required by any copied object.
     pub glibc_required: Option<(u32, u32)>,
@@ -109,7 +107,6 @@ pub fn build_plan(
         items: Vec::new(),
         patches: Vec::new(),
         objects: Vec::new(),
-        binaries_dest: Vec::new(),
         warnings: Vec::new(),
         glibc_required: None,
     };
@@ -210,32 +207,30 @@ pub fn build_plan(
                 kind: e.kind,
                 new_runpath: Some(rp.clone()),
                 old_runpath: info.runpath.clone().or(info.rpath.clone()),
-                optional: false,
             });
         }
 
         // The interpreter is part of the closure: copy the file the
         // executable references via PT_INTERP (plus its symlink chain).
-        if e.kind == Kind::Binary {
-            plan.binaries_dest.push(dest.clone());
-            if let Some(interp) = info.interp.clone() {
-                let host_interp = ctx.to_host(&interp);
-                if host_interp.is_file() {
-                    let real_interp = host_interp
-                        .canonicalize()
-                        .with_context(|| format!("canonicalise {interp}"))?;
-                    let real_image = image_of(&real_interp, &ctx.sysroot)?;
-                    enqueue_chain(ctx, &interp, &host_interp, &real_image, &mut plan.items)?;
-                    queue.push_back(QueueEntry {
-                        real: real_interp,
-                        dest: real_image,
-                        kind: Kind::Interp,
-                        is_file: false,
-                    });
-                } else {
-                    plan.warnings
-                        .push(format!("interpreter {interp} not found in sysroot"));
-                }
+        if e.kind == Kind::Binary
+            && let Some(interp) = info.interp.clone()
+        {
+            let host_interp = ctx.to_host(&interp);
+            if host_interp.is_file() {
+                let real_interp = host_interp
+                    .canonicalize()
+                    .with_context(|| format!("canonicalise {interp}"))?;
+                let real_image = image_of(&real_interp, &ctx.sysroot)?;
+                enqueue_chain(ctx, &interp, &host_interp, &real_image, &mut plan.items)?;
+                queue.push_back(QueueEntry {
+                    real: real_interp,
+                    dest: real_image,
+                    kind: Kind::Interp,
+                    is_file: false,
+                });
+            } else {
+                plan.warnings
+                    .push(format!("interpreter {interp} not found in sysroot"));
             }
         }
 
@@ -248,6 +243,7 @@ pub fn build_plan(
             rpath: info.rpath.clone(),
             runpath: info.runpath.clone(),
             interp: info.interp.clone(),
+            flavor: info.flavor,
         });
 
         let exec = if e.kind == Kind::Binary {

@@ -143,8 +143,8 @@ ldking pack --file /opt/app/plugins/{a.so,b.so} -o /out
 | `-o, --out <DIR>` | Target directory (becomes an image root) |
 | `--sysroot <DIR>` | Resolve dependencies against this tree instead of `/` |
 | `--ld-library-path <DIRS>` | Extra search dirs, like `LD_LIBRARY_PATH` |
-| `--exclude <SONAME>` | Never copy a library with this soname |
-| `--include <SONAME>` | Cancel `--exclude` for this soname (it does not add new dependencies) |
+| `--exclude <SONAME>...` | Never copy a library with this soname; several values/repeated flags |
+| `--include <SONAME>...` | Cancel `--exclude` for this soname (it does not add new dependencies) |
 | `--set-runpath <VALUE>` | Explicit `RUNPATH` override on every dynamically linked binary; static ones are skipped and the value is authoritative |
 | `--file SRC[:DEST]...` | Extra file/plugin; ELF dependencies are closed. Several values and braces are accepted |
 | `--manifest <PATH>` | Write a JSON manifest |
