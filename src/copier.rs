@@ -25,8 +25,30 @@ pub fn materialize(root: &Path, items: &[PlanItem]) -> Result<()> {
     Ok(())
 }
 
+/// Map an image path to a host path, refusing `..` components as a last line
+/// of defence: plan destinations are normalized earlier, but nothing that
+/// escapes the output root may ever be written.
+fn host_dest(root: &Path, dest: &str) -> Result<std::path::PathBuf> {
+    use std::path::Component;
+    let mut rel = std::path::PathBuf::new();
+    for comp in std::path::Path::new(dest.trim_start_matches('/')).components() {
+        match comp {
+            Component::Normal(c) => rel.push(c),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!("destination `{dest}` escapes the output directory")
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        bail!("destination `{dest}` resolves to the output directory itself");
+    }
+    Ok(root.join(rel))
+}
+
 fn create_link(root: &Path, item: &PlanItem) -> Result<()> {
-    let dest = root.join(item.dest.trim_start_matches('/'));
+    let dest = host_dest(root, &item.dest)?;
     let parent = dest
         .parent()
         .map(|p| p.to_path_buf())
@@ -95,7 +117,7 @@ pub(crate) fn physical_path(path: &Path) -> PathBuf {
 }
 
 fn create_file(root: &Path, item: &PlanItem) -> Result<()> {
-    let dest = root.join(item.dest.trim_start_matches('/'));
+    let dest = host_dest(root, &item.dest)?;
     let parent = dest
         .parent()
         .map(|p| p.to_path_buf())

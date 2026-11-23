@@ -972,3 +972,312 @@ fn pack_accepts_multiple_binary_values() {
     let _ = std::fs::remove_dir_all(&fix.dir);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `--file SRC:DEST` must never write outside --out via `..`.
+#[test]
+fn file_dest_cannot_escape_output_root() {
+    let root = unique_dir("dest-escape");
+    let src = std::env::temp_dir().join(format!("ldking-src-{}.txt", std::process::id()));
+    std::fs::write(&src, b"payload").unwrap();
+    let escaped_name = format!("ldking-escaped-{}.txt", std::process::id());
+    let escaped = root.parent().unwrap().join(&escaped_name);
+    let _ = std::fs::remove_file(&escaped);
+
+    let dest = format!("../{escaped_name}");
+    let arg = format!("{}:{dest}", src.display());
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        "/bin/true",
+        "-o",
+        root.to_str().unwrap(),
+        "--file",
+        &arg,
+        "--no-find-fallback",
+    ]);
+    assert!(
+        !ok,
+        "pack must reject an escaping destination\nstdout:\n{out}"
+    );
+    assert!(
+        err.contains("escapes the output directory"),
+        "stderr:\n{err}"
+    );
+    assert!(
+        !escaped.exists(),
+        "file was written outside --out: {escaped:?}"
+    );
+
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Safe `..` components are normalized inside the tree, and relative image
+/// paths get a leading slash.
+#[test]
+fn file_dest_is_normalized_inside_root() {
+    let root = unique_dir("dest-normalize");
+    let src = std::env::temp_dir().join(format!("ldking-src2-{}.txt", std::process::id()));
+    std::fs::write(&src, b"payload").unwrap();
+
+    let arg = format!("{}:opt/app/../conf/data.txt", src.display());
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        "/bin/true",
+        "-o",
+        root.to_str().unwrap(),
+        "--file",
+        &arg,
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        root.join("opt/conf/data.txt").is_file(),
+        "destination was not normalized: {:?}",
+        walk(&root)
+    );
+
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `--no-verify` skips the final check but must still repair rpath; the
+/// packed binary has to run.
+#[test]
+fn no_verify_still_repairs_rpath() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("noverify");
+    let root = unique_dir("noverify-out");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-verify",
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        out.contains("repairing rpath"),
+        "repair did not run with --no-verify:\nstdout:\n{out}"
+    );
+    assert!(
+        out.contains("verification skipped (--no-verify)"),
+        "stdout:\n{out}"
+    );
+
+    let main_dest = walk(&root)
+        .into_iter()
+        .find(|p| p.ends_with("/main"))
+        .expect("packed binary");
+    let st = Command::new(&main_dest).status().unwrap();
+    assert_eq!(st.code(), Some(6), "packed binary did not run");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An explicit --set-runpath that covers the dependency is kept verbatim.
+#[test]
+fn set_runpath_is_kept_when_it_resolves() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("setrp-ok");
+    let root = unique_dir("setrp-ok-out");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--set-runpath",
+        "$ORIGIN",
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let main_dest = walk(&root)
+        .into_iter()
+        .find(|p| p.ends_with("/main"))
+        .unwrap();
+    let s = show(Path::new(&main_dest));
+    assert!(s.contains("runpath:       $ORIGIN"), "show:\n{s}");
+    let st = Command::new(&main_dest).status().unwrap();
+    assert_eq!(st.code(), Some(6));
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An explicit --set-runpath that does not resolve must fail loudly instead of
+/// being silently rewritten by the repair phase.
+#[test]
+fn set_runpath_is_not_silently_overwritten() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("setrp-bad");
+    let root = unique_dir("setrp-bad-out");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--set-runpath",
+        "/custom",
+        "--no-find-fallback",
+    ]);
+    assert!(
+        !ok,
+        "pack must fail when --set-runpath cannot resolve\nstdout:\n{out}"
+    );
+    assert!(
+        err.contains("--set-runpath"),
+        "error must name the flag, stderr:\n{err}"
+    );
+
+    let main_dest = walk(&root)
+        .into_iter()
+        .find(|p| p.ends_with("/main"))
+        .expect("binary was copied before verification");
+    let s = show(Path::new(&main_dest));
+    assert!(
+        s.contains("runpath:       /custom"),
+        "explicit value was rewritten: show:\n{s}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Static executables have no loader; --set-runpath must skip them (with a
+/// dynamic binary in the same run still being patched).
+#[test]
+fn set_runpath_skips_static_binaries() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("mixed");
+    let dir = fix.dir.clone();
+    std::fs::write(dir.join("static.c"), "int main(void) { return 7; }\n").unwrap();
+    let static_bin = dir.join("static-bin");
+    let built = Command::new("cc")
+        .arg("-static")
+        .arg("-o")
+        .arg(&static_bin)
+        .arg(dir.join("static.c"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !built {
+        eprintln!("skipping: static libc is not available");
+        let _ = std::fs::remove_dir_all(&fix.dir);
+        return;
+    }
+
+    let root = unique_dir("mixed-out");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        static_bin.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--set-runpath",
+        "$ORIGIN",
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let copied = walk(&root);
+    let dyn_dest = copied.iter().find(|p| p.ends_with("/main")).unwrap();
+    let static_dest = copied.iter().find(|p| p.ends_with("/static-bin")).unwrap();
+    assert_eq!(Command::new(dyn_dest).status().unwrap().code(), Some(6));
+    assert_eq!(Command::new(static_dest).status().unwrap().code(), Some(7));
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn rd16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn rd32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn rd64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// Point DT_RUNPATH at an offset far outside DT_STRSZ.
+fn corrupt_runpath_offset(path: &Path) {
+    let mut b = std::fs::read(path).unwrap();
+    let phoff = rd64(&b, 0x20) as usize;
+    let phentsize = rd16(&b, 0x36) as usize;
+    let phnum = rd16(&b, 0x38) as usize;
+    let mut dynamic = None;
+    for i in 0..phnum {
+        let o = phoff + i * phentsize;
+        if rd32(&b, o) == 2 {
+            dynamic = Some((rd64(&b, o + 8) as usize, rd64(&b, o + 32) as usize));
+        }
+    }
+    let (off, size) = dynamic.expect("no PT_DYNAMIC");
+    for i in 0..size / 16 {
+        let o = off + i * 16;
+        if rd64(&b, o) == 29 {
+            b[o + 8..o + 16].copy_from_slice(&0x00ff_fff0u64.to_le_bytes());
+            std::fs::write(path, b).unwrap();
+            return;
+        }
+    }
+    panic!("fixture has no DT_RUNPATH");
+}
+
+/// A corrupted dynstr offset must produce an error, never a panic.
+#[test]
+fn corrupt_elf_is_an_error_not_a_panic() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ldking-corrupt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.c"), "int main(void){return 0;}\n").unwrap();
+    let bin = dir.join("a");
+    assert!(
+        Command::new("cc")
+            .arg("-o")
+            .arg(&bin)
+            .arg(dir.join("m.c"))
+            .arg("-Wl,-rpath,/opt/abc")
+            .status()
+            .unwrap()
+            .success()
+    );
+    corrupt_runpath_offset(&bin);
+
+    let out = Command::new(ldking())
+        .args(["patch", bin.to_str().unwrap(), "--runpath", "/x"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "corrupt ELF must be rejected");
+    assert!(
+        stderr.contains("outside DT_STRSZ"),
+        "expected a bounds error, stderr:\n{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "patcher panicked:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -33,7 +33,8 @@ dist: build
 	else \
 		echo "ERROR: $(DIST) is dynamically linked"; exit 1; \
 	fi
-	sha256sum $(DIST) > $(DIST).sha256
+	@cd dist && sha256sum $(notdir $(DIST)) > $(notdir $(DIST)).sha256
+	@cd dist && sha256sum -c $(notdir $(DIST)).sha256
 	@cat $(DIST).sha256
 
 verify: dist

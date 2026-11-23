@@ -141,9 +141,10 @@ fn build_plan(bytes: &[u8]) -> Result<DynPlan> {
         .ok_or_else(|| anyhow!("no DT_STRSZ"))?;
     let str_off = vaddr_to_off(strtab_vaddr)
         .ok_or_else(|| anyhow!("DT_STRTAB {strtab_vaddr:#x} is not inside a PT_LOAD segment"))?;
-    if str_off + str_sz > bytes.len() {
-        bail!("dynstr range out of file bounds");
-    }
+    str_off
+        .checked_add(str_sz)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| anyhow!("dynstr range out of file bounds"))?;
 
     let entry_sz = if class == ELFCLASS64 { 16 } else { 8 };
     let n_entries = (dyn_ph.p_filesz as usize) / entry_sz;
@@ -175,6 +176,17 @@ fn build_plan(bytes: &[u8]) -> Result<DynPlan> {
             _ => {}
         }
         entries.push((off, tag, val));
+    }
+
+    // The dynamic table is untrusted input: every R[UN]PATH offset must point
+    // inside DT_STRSZ before it is used to slice the file.
+    for &(_, tag, val) in &entries {
+        if matches!(tag, DT_RPATH | DT_RUNPATH) && val as usize >= str_sz {
+            bail!(
+                "DT_RPATH/DT_RUNPATH string offset {val:#x} is outside DT_STRSZ ({str_sz} bytes); \
+                 the ELF file is corrupt"
+            );
+        }
     }
 
     // Collect every referenced dynstr range: dynamic string tags, dynamic
@@ -288,7 +300,20 @@ fn verdef_refs(elf: &Elf, bytes: &[u8]) -> Vec<usize> {
     refs
 }
 
-fn write_entry(bytes: &mut [u8], plan: &DynPlan, entry_file_off: usize, tag: u64, val: u64) {
+fn write_entry(
+    bytes: &mut [u8],
+    plan: &DynPlan,
+    entry_file_off: usize,
+    tag: u64,
+    val: u64,
+) -> Result<()> {
+    let width = if plan.class == ELFCLASS64 { 16 } else { 8 };
+    let end = entry_file_off
+        .checked_add(width)
+        .ok_or_else(|| anyhow!("dynamic entry offset overflow"))?;
+    if end > bytes.len() {
+        bail!("dynamic entry at {entry_file_off:#x} is outside the file");
+    }
     if plan.class == ELFCLASS64 {
         bytes[entry_file_off..entry_file_off + 8].copy_from_slice(&tag.to_le_bytes());
         bytes[entry_file_off + 8..entry_file_off + 16].copy_from_slice(&val.to_le_bytes());
@@ -296,12 +321,24 @@ fn write_entry(bytes: &mut [u8], plan: &DynPlan, entry_file_off: usize, tag: u64
         bytes[entry_file_off..entry_file_off + 4].copy_from_slice(&(tag as u32).to_le_bytes());
         bytes[entry_file_off + 4..entry_file_off + 8].copy_from_slice(&(val as u32).to_le_bytes());
     }
+    Ok(())
 }
 
-fn write_dynstr(bytes: &mut [u8], off: usize, value: &str, cap_end: usize) {
+fn write_dynstr(bytes: &mut [u8], off: usize, value: &str, cap_end: usize) -> Result<()> {
     let vb = value.as_bytes();
-    bytes[off..off + vb.len()].copy_from_slice(vb);
-    bytes[off + vb.len()..cap_end].fill(0);
+    let end = off
+        .checked_add(vb.len())
+        .ok_or_else(|| anyhow!("dynstr write offset overflow"))?;
+    if end > cap_end || cap_end > bytes.len() {
+        bail!(
+            "dynstr write [{off:#x}..{end:#x}) exceeds its reserved range \
+             (cap {cap_end:#x}, file {} bytes)",
+            bytes.len()
+        );
+    }
+    bytes[off..end].copy_from_slice(vb);
+    bytes[end..cap_end].fill(0);
+    Ok(())
 }
 
 /// Find a free dynstr region of `need` bytes. Byte ranges outside every
@@ -372,37 +409,47 @@ fn set_dyn_path(bytes: &mut [u8], value: &str, prefer_rpath: bool) -> Result<Pat
         // Convert DT_RUNPATH to DT_RPATH: RPATH of the executable is searched
         // for transitive dependencies, so bundled libs stay unpatched.
         if prefer_rpath && tag == DT_RUNPATH {
-            write_entry(bytes, &plan, entry_off, DT_RPATH, d_val);
+            write_entry(bytes, &plan, entry_off, DT_RPATH, d_val)?;
             plan.entries[idx].1 = DT_RPATH;
             converted = true;
         }
 
-        let old_off = plan.str_off + d_val as usize;
-        let old_len = bytes[old_off..plan.str_off + plan.str_sz]
-            .iter()
-            .position(|&b| b == 0)
-            .map_or(plan.str_sz - d_val as usize, |p| p)
-            + 1;
+        let str_end = plan
+            .str_off
+            .checked_add(plan.str_sz)
+            .ok_or_else(|| anyhow!("dynstr range overflow"))?;
+        let old_off = plan
+            .str_off
+            .checked_add(d_val as usize)
+            .ok_or_else(|| anyhow!("R[UN]PATH string offset overflow"))?;
+        if old_off >= str_end {
+            bail!("R[UN]PATH string offset is outside DT_STRSZ; the ELF file is corrupt");
+        }
+        let nul = bytes
+            .get(old_off..str_end)
+            .and_then(|s| s.iter().position(|&b| b == 0))
+            .ok_or_else(|| anyhow!("R[UN]PATH string is not NUL-terminated inside DT_STRSZ"))?;
+        let old_len = nul + 1;
         let old_end = old_off + old_len;
         let old_str = String::from_utf8_lossy(&bytes[old_off..old_end - 1]).into_owned();
         if old_str == value {
             return finish(bytes, RunpathPatch::Unchanged, converted, value);
         }
         if new_len <= old_len {
-            write_dynstr(bytes, old_off, value, old_end);
+            write_dynstr(bytes, old_off, value, old_end)?;
             return finish(bytes, RunpathPatch::ReplacedInPlace, converted, value);
         }
         // New value longer than the old one: look for free dynstr space.
         let iv = (d_val as usize, old_end - plan.str_off);
         if let Some((pos, cap)) = find_free_region(bytes, &plan, new_len, Some(iv)) {
-            write_dynstr(bytes, pos, value, cap);
+            write_dynstr(bytes, pos, value, cap)?;
             write_entry(
                 bytes,
                 &plan,
                 entry_off,
                 plan.entries[idx].1,
                 (pos - plan.str_off) as u64,
-            );
+            )?;
             return finish(bytes, RunpathPatch::RewrittenToFreeSpace, converted, value);
         }
         bail!(
@@ -424,14 +471,14 @@ fn set_dyn_path(bytes: &mut [u8], value: &str, prefer_rpath: bool) -> Result<Pat
     if let Some((pos, cap)) = find_free_region(bytes, &plan, new_len, None) {
         let (entry_file_off, _, _) = plan.entries[first_null];
         let tag = if prefer_rpath { DT_RPATH } else { DT_RUNPATH };
-        write_dynstr(bytes, pos, value, cap);
+        write_dynstr(bytes, pos, value, cap)?;
         write_entry(
             bytes,
             &plan,
             entry_file_off,
             tag,
             (pos - plan.str_off) as u64,
-        );
+        )?;
         return finish(bytes, RunpathPatch::AddedEntry, false, value);
     }
     bail!(
@@ -467,7 +514,7 @@ fn ensure_origin_flag(bytes: &mut [u8]) -> Result<bool> {
     for (off, tag, val) in &plan.entries {
         if *tag == DT_FLAGS_1 {
             if val & DF_1_ORIGIN == 0 {
-                write_entry(bytes, &plan, *off, DT_FLAGS_1, val | DF_1_ORIGIN);
+                write_entry(bytes, &plan, *off, DT_FLAGS_1, val | DF_1_ORIGIN)?;
             }
             return Ok(true);
         }
@@ -476,7 +523,7 @@ fn ensure_origin_flag(bytes: &mut [u8]) -> Result<bool> {
     match plan.first_null {
         Some(first_null) if plan.null_count >= 2 => {
             let (off, _, _) = plan.entries[first_null];
-            write_entry(bytes, &plan, off, DT_FLAGS_1, DF_1_ORIGIN);
+            write_entry(bytes, &plan, off, DT_FLAGS_1, DF_1_ORIGIN)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -510,7 +557,13 @@ pub fn set_interp(bytes: &mut [u8], value: &str) -> Result<()> {
             filesz
         );
     }
-    write_dynstr(bytes, off, value, off + filesz);
+    let cap_end = off
+        .checked_add(filesz)
+        .ok_or_else(|| anyhow!("PT_INTERP range overflow"))?;
+    if cap_end > bytes.len() {
+        bail!("PT_INTERP range [{off:#x}..{cap_end:#x}) is outside the file");
+    }
+    write_dynstr(bytes, off, value, cap_end)?;
     Ok(())
 }
 
@@ -590,6 +643,39 @@ mod synthetic_tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn corrupt_runpath_offset_is_an_error_not_a_panic() {
+        let mut f = build_synthetic();
+        let dyn_off = 176 + 42;
+        // Replace the DT_SONAME entry with a DT_RUNPATH entry whose string
+        // offset points far outside DT_STRSZ.
+        let o = dyn_off + 3 * 16;
+        f[o..o + 8].copy_from_slice(&DT_RUNPATH.to_le_bytes());
+        f[o + 8..o + 16].copy_from_slice(&0x00ff_fff0u64.to_le_bytes());
+
+        let err = set_runpath(&mut f, "/x").unwrap_err();
+        assert!(
+            format!("{err}").contains("outside DT_STRSZ"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn unterminated_runpath_string_is_an_error() {
+        let mut f = build_synthetic();
+        let dyn_off = 176 + 42;
+        let o = dyn_off + 3 * 16;
+        f[o..o + 8].copy_from_slice(&DT_RUNPATH.to_le_bytes());
+        f[o + 8..o + 16].copy_from_slice(&39u64.to_le_bytes()); // "34X..." below
+        f[176 + 41] = b'X'; // remove the last NUL of the dynstr
+
+        let err = set_runpath(&mut f, "/x").unwrap_err();
+        assert!(
+            format!("{err}").contains("not NUL-terminated"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

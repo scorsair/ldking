@@ -22,7 +22,7 @@ pub struct PlanItem {
     pub kind: Kind,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ObjectPatch {
     /// Image path of the copied file to patch.
     pub dest: String,
@@ -198,8 +198,11 @@ pub fn build_plan(
 
         let dest = e.dest.clone();
 
-        // Explicit user override: set RUNPATH on every packed binary.
+        // Explicit user override: set RUNPATH on every dynamically linked
+        // binary. Static executables have no loader: patching them would only
+        // fail (no dynamic section) or produce a useless value.
         if e.kind == Kind::Binary
+            && info.interp.is_some()
             && let Some(rp) = &opts.set_runpath
         {
             plan.patches.push(ObjectPatch {
@@ -409,6 +412,32 @@ pub fn normalize_lexical(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Normalize a user-supplied destination into an image path and refuse
+/// anything that would escape the output root. Relative paths are interpreted
+/// as image paths (`opt/x` -> `/opt/x`), `.` components are dropped and `..`
+/// is only allowed when it stays inside the tree.
+pub fn normalize_dest(dest: &str) -> Result<String> {
+    if dest.is_empty() {
+        bail!("destination must not be empty");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in dest.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    bail!("destination `{dest}` escapes the output directory");
+                }
+            }
+            c => parts.push(c),
+        }
+    }
+    if parts.is_empty() {
+        bail!("destination `{dest}` resolves to the output directory itself");
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
 pub fn image_of(real: &Path, sysroot: &Path) -> Result<String> {
     match real.strip_prefix(sysroot) {
         Ok(rel) => {
@@ -424,5 +453,29 @@ pub fn image_of(real: &Path, sysroot: &Path) -> Result<String> {
             real.display(),
             sysroot.display()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_dest;
+
+    #[test]
+    fn normalizes_safe_destinations() {
+        assert_eq!(normalize_dest("/opt/app/conf").unwrap(), "/opt/app/conf");
+        assert_eq!(normalize_dest("opt/app/conf").unwrap(), "/opt/app/conf");
+        assert_eq!(normalize_dest("/opt/./app//conf").unwrap(), "/opt/app/conf");
+        assert_eq!(normalize_dest("/opt/app/../conf").unwrap(), "/opt/conf");
+        assert_eq!(normalize_dest("/a/b/../../c").unwrap(), "/c");
+    }
+
+    #[test]
+    fn rejects_escaping_destinations() {
+        for bad in ["", "/", "/..", "../../x", "/a/../../x", "a/../../../x"] {
+            assert!(
+                normalize_dest(bad).is_err(),
+                "destination {bad:?} must be rejected"
+            );
+        }
     }
 }

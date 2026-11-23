@@ -82,7 +82,9 @@ enum Command {
         /// Copy this soname even when excluded (overrides --exclude)
         #[arg(long = "include", value_name = "SONAME")]
         include: Vec<String>,
-        /// Explicit override: set this RUNPATH on every packed binary
+        /// Explicit override: set this RUNPATH on every dynamically linked
+        /// binary. The value is authoritative: verification fails instead of
+        /// silently extending it; static binaries are skipped
         #[arg(long, value_name = "VALUE")]
         set_runpath: Option<String>,
         /// Extra files: SRC or SRC:DEST (image path); symlink aliases are
@@ -93,7 +95,7 @@ enum Command {
         /// Write a JSON manifest of the operation
         #[arg(long, value_name = "PATH")]
         manifest: Option<PathBuf>,
-        /// Skip the final resolution verification
+        /// Skip the final resolution simulation/loader check (rpath repair still runs)
         #[arg(long)]
         no_verify: bool,
         /// Disable the last-resort filesystem search for unresolved sonames
@@ -434,7 +436,7 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
     let mut files = Vec::new();
     for f in &a.files {
         let (src, dest) = match f.split_once(':') {
-            Some((s, d)) => (s.to_string(), d.to_string()),
+            Some((s, d)) => (s.to_string(), planner::normalize_dest(d)?),
             None => {
                 let real = Path::new(f)
                     .canonicalize()
@@ -478,7 +480,7 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
         a.out.display()
     );
 
-    apply_patches(&a.out, &plan)?;
+    apply_patches(&a.out, &mut plan)?;
 
     // Surface planner warnings before verification: they explain why a
     // dependency may be missing (e.g. an unresolvable soname).
@@ -489,9 +491,9 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
         }
     }
 
-    if !a.no_verify {
-        verify_tree(&a.out, &mut plan, &opts)?;
-    }
+    // Repair is part of building a working tree and always runs; --no-verify
+    // only relaxes the final simulation/loader check.
+    verify_tree(&a.out, &mut plan, &opts, !a.no_verify)?;
 
     if let Some(mpath) = &a.manifest {
         write_manifest(mpath, &a.out, &plan)?;
@@ -535,9 +537,11 @@ fn print_plan(plan: &planner::PackPlan) {
     }
 }
 
-fn apply_patches(out: &Path, plan: &planner::PackPlan) -> Result<()> {
+fn apply_patches(out: &Path, plan: &mut planner::PackPlan) -> Result<()> {
     let mut errors: Vec<String> = Vec::new();
-    for p in &plan.patches {
+    // Clone the (small) patch list so the plan can be updated while iterating.
+    let patches = plan.patches.clone();
+    for p in &patches {
         let Some(rp) = &p.new_runpath else { continue };
         let dest = out.join(p.dest.trim_start_matches('/'));
         let mut bytes = std::fs::read(&dest).with_context(|| format!("read {}", dest.display()))?;
@@ -549,6 +553,15 @@ fn apply_patches(out: &Path, plan: &planner::PackPlan) -> Result<()> {
                 std::fs::write(&dest, &bytes)
                     .with_context(|| format!("write {}", dest.display()))?;
                 std::fs::set_permissions(&dest, perms)?;
+                // Keep the in-memory object in sync with the file on disk so
+                // verification simulates the tree as it actually is and never
+                // overwrites an explicit --set-runpath value.
+                if let Ok(info) = elfinfo::ElfInfo::load(&dest, p.dest.clone())
+                    && let Some(obj) = plan.objects.iter_mut().find(|o| o.dest == p.dest)
+                {
+                    obj.rpath = info.rpath;
+                    obj.runpath = info.runpath;
+                }
             }
             Err(e) => {
                 let msg = format!("runpath {}: {e}", p.dest);
@@ -625,7 +638,12 @@ fn resolvable_in_root(
 }
 
 /// Target-tree resolution simulation, rpath repair, then the live loader run.
-fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> Result<()> {
+fn verify_tree(
+    out: &Path,
+    plan: &mut planner::PackPlan,
+    opts: &PackOptions,
+    strict: bool,
+) -> Result<()> {
     let conf_dirs = ldconf::parse_ld_conf(&out.join("etc/ld.so.conf"), 0).unwrap_or_default();
     let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
     let includes: std::collections::HashSet<&String> = opts.user_includes.iter().collect();
@@ -664,6 +682,21 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
             if resolvable_in_root(out, needed, obj, &conf_dirs) {
                 continue;
             }
+            // An explicit --set-runpath is authoritative: never silently
+            // rewrite the user's value during repair.
+            if opts.set_runpath.is_some() && obj.kind == Kind::Binary {
+                let msg = format!(
+                    "`{needed}` (required by {}) does not resolve via the explicit \
+                     --set-runpath value; add the library directory to the value or \
+                     drop --set-runpath",
+                    obj.dest
+                );
+                if strict {
+                    bail!("verification failed: {msg}");
+                }
+                eprintln!("warning: {msg}");
+                continue;
+            }
             let dir =
                 copied_by_name
                     .get(needed)
@@ -686,14 +719,20 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
                         e.push((needed.clone(), v));
                     }
                 }
-                None => bail!(
-                    "verification failed: `{needed}` (required by {}) was not copied and \
-                     does not resolve inside the target tree\n  hint: if the library exists \
-                     only at runtime (ld.so.cache, LD_LIBRARY_PATH, custom prefix), pass \
-                     `--ld-library-path DIR`, `--sysroot DIR` or copy it explicitly with \
-                     `--file SRC[:DEST]`",
-                    obj.dest
-                ),
+                None => {
+                    let msg = format!(
+                        "`{needed}` (required by {}) was not copied and does not resolve \
+                         inside the target tree\n  hint: if the library exists only at \
+                         runtime (ld.so.cache, LD_LIBRARY_PATH, custom prefix), pass \
+                         `--ld-library-path DIR`, `--sysroot DIR` or copy it explicitly \
+                         with `--file SRC[:DEST]`",
+                        obj.dest
+                    );
+                    if strict {
+                        bail!("verification failed: {msg}");
+                    }
+                    eprintln!("warning: {msg}");
+                }
             }
         }
     }
@@ -798,9 +837,13 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
                                     kind: Kind::Lib,
                                 });
                             }
-                            None => bail!(
-                                "verification failed: cannot repair `{soname}` for {obj_dest}: {err}"
-                            ),
+                            None => {
+                                let msg = format!("cannot repair `{soname}` for {obj_dest}: {err}");
+                                if strict {
+                                    bail!("verification failed: {msg}");
+                                }
+                                eprintln!("warning: {msg}");
+                            }
                         }
                     }
                 }
@@ -809,24 +852,36 @@ fn verify_tree(out: &Path, plan: &mut planner::PackPlan, opts: &PackOptions) -> 
     }
 
     // 3. re-simulate to be sure
+    let mut unresolved = 0usize;
     for obj in &plan.objects {
         for needed in &obj.needed {
             if excludes.contains(&needed) && !includes.contains(&needed) {
                 continue;
             }
             if !resolvable_in_root(out, needed, obj, &conf_dirs) {
-                bail!(
-                    "verification failed: `{needed}` (required by {}) does not resolve \
-                     inside the target tree",
+                let msg = format!(
+                    "`{needed}` (required by {}) does not resolve inside the target tree",
                     obj.dest
                 );
+                if strict {
+                    bail!("verification failed: {msg}");
+                }
+                eprintln!("warning: {msg}");
+                unresolved += 1;
             }
         }
     }
-    println!("verification: all dependencies resolve inside the tree");
 
-    // 4. live check with the real loader
-    live_check(out, plan)?;
+    if strict {
+        println!("verification: all dependencies resolve inside the tree");
+        // 4. live check with the real loader
+        live_check(out, plan)?;
+    } else {
+        if unresolved > 0 {
+            eprintln!("warning: {unresolved} unresolved dependenc(ies) after repair");
+        }
+        println!("verification skipped (--no-verify): repairs applied, loader check not run");
+    }
     Ok(())
 }
 

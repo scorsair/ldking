@@ -44,6 +44,7 @@ ldd and copy". ldking solves the last-mile problem of minimal container images:
 - **Verifiable contract**: after packing, ldking *simulates* the target-tree resolution for
   every copied object, repairs broken search rules, then runs the real loader
   (`chroot <out> <interp> --list <dest>`) — exit 0 means the tree is self-contained.
+  With `--no-verify` the loader/simulation check is skipped, but rpath repair still runs.
 
 ## Features
 
@@ -77,6 +78,15 @@ Releases ship `ldking-linux-amd64` — a **fully static musl build with no glibc
 dependency** that runs on any x86_64 Linux distribution: Oracle Linux/RHEL,
 Debian/Ubuntu, Alpine, distroless and `scratch`. Download it, verify the
 checksum and run it — no runtime libraries required.
+
+```sh
+VERSION=0.1.0
+BASE="https://github.com/scorsair/ldking/releases/download/v${VERSION}"
+curl -fsSLO "${BASE}/ldking-linux-amd64"
+curl -fsSLO "${BASE}/ldking-linux-amd64.sha256"
+sha256sum -c ldking-linux-amd64.sha256   # both files in the same directory
+chmod +x ldking-linux-amd64
+```
 
 ### From source
 
@@ -135,7 +145,7 @@ ldking pack -b /usr/lib/foo/{libfoo,libbar}.so.1 -o /out
 | `--set-runpath <VALUE>` | Explicit `RUNPATH` override on every packed binary |
 | `--file SRC[:DEST]...` | Extra file/plugin; ELF dependencies are closed. Several values and braces are accepted |
 | `--manifest <PATH>` | Write a JSON manifest |
-| `--no-verify` | Skip the final verification |
+| `--no-verify` | Skip the final simulation/loader check (repair still runs) |
 | `--no-find-fallback` | Disable the last-resort whole-tree soname search |
 | `--dry-run` | Print the plan and exit |
 
@@ -152,16 +162,29 @@ ldking patch ./tool --runpath '$ORIGIN'   # in-place R[UN]PATH surgery
 ### Distroless (recommended)
 
 ```dockerfile
-FROM rust:1 AS build
+# Pin both stages to the same Debian release: the packed libc/loader must match
+# the runtime base.
+FROM rust:1-bookworm AS build
 COPY . /src
 WORKDIR /src
 RUN cargo build --release
-# build your tool here, then:
+
+# Static ldking release binary, checksum-verified (pin the version in real builds).
+ARG LDKING_VERSION=0.1.0
+RUN curl -fsSLo /tmp/ldking-linux-amd64 \
+      "https://github.com/scorsair/ldking/releases/download/v${LDKING_VERSION}/ldking-linux-amd64" \
+ && curl -fsSLo /tmp/ldking-linux-amd64.sha256 \
+      "https://github.com/scorsair/ldking/releases/download/v${LDKING_VERSION}/ldking-linux-amd64.sha256" \
+ && cd /tmp && sha256sum -c ldking-linux-amd64.sha256 \
+ && install -m 0755 ldking-linux-amd64 /usr/local/bin/ldking
+
 RUN ldking pack -b /src/target/release/mytool -o /out
 
 FROM gcr.io/distroless/base-debian12
 COPY --from=build /out/ /
-ENTRYPOINT ["/usr/local/bin/mytool"]
+# Paths are mirrored: the binary stays at /src/target/release/mytool unless you
+# move it with `--file SRC:/usr/local/bin/mytool`.
+ENTRYPOINT ["/src/target/release/mytool"]
 ```
 
 The tree mirrors absolute paths (`/out/usr/lib/...`), so `COPY /out/ /` merges it into `/`
@@ -170,13 +193,10 @@ case.
 
 ### FROM scratch
 
-Bundle libc and the loader too (the closure is complete by default), and optionally move the
-executable with an alias:
+Reuse the `build` stage from above; the closure already includes libc and the loader:
 
 ```dockerfile
-FROM build
-RUN ldking pack -b /src/target/release/mytool -o /out
-
+# ...same `FROM rust:1-bookworm AS build` stage as above...
 FROM scratch
 COPY --from=build /out/ /
 ENTRYPOINT ["/src/target/release/mytool"]
