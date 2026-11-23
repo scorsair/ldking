@@ -112,7 +112,8 @@ artifact) whenever the binary must run on a different distribution.
 ## Usage
 
 ```
-ldking pack -b BIN [BIN...] -o DIR [OPTIONS]
+ldking pack [-b BIN...] [--file SRC...] -o DIR [OPTIONS]
+ldking verify --root DIR [--no-live] [--strict]
 ldking tree|show|patch ...
 ```
 
@@ -132,6 +133,8 @@ ldking pack -b /usr/bin/bash -b /usr/bin/less -o /out
 ldking pack -b /usr/bin/bash /usr/bin/less -o /out
 ldking pack -b /usr/bin/{bash,less,env,logger,sed} -o /out
 ldking pack -b /usr/lib/foo/{libfoo,libbar}.so.1 -o /out
+# plugins/data only, no binary:
+ldking pack --file /opt/app/plugins/{a.so,b.so} -o /out
 ```
 
 | Option | Description |
@@ -141,13 +144,27 @@ ldking pack -b /usr/lib/foo/{libfoo,libbar}.so.1 -o /out
 | `--sysroot <DIR>` | Resolve dependencies against this tree instead of `/` |
 | `--ld-library-path <DIRS>` | Extra search dirs, like `LD_LIBRARY_PATH` |
 | `--exclude <SONAME>` | Never copy a library with this soname |
-| `--include <SONAME>` | Force-copy despite `--exclude` |
-| `--set-runpath <VALUE>` | Explicit `RUNPATH` override on every packed binary |
+| `--include <SONAME>` | Cancel `--exclude` for this soname (it does not add new dependencies) |
+| `--set-runpath <VALUE>` | Explicit `RUNPATH` override on every dynamically linked binary; static ones are skipped and the value is authoritative |
 | `--file SRC[:DEST]...` | Extra file/plugin; ELF dependencies are closed. Several values and braces are accepted |
 | `--manifest <PATH>` | Write a JSON manifest |
 | `--no-verify` | Skip the final simulation/loader check (repair still runs) |
 | `--no-find-fallback` | Disable the last-resort whole-tree soname search |
-| `--dry-run` | Print the plan and exit |
+| `--no-env` | Ignore `LD_LIBRARY_PATH` from the process environment |
+| `--strict-verify` | Treat approximate (non-root) loader failures as fatal |
+| `--dry-run` | Print the plan (including warnings) and exit without writing |
+
+### verify
+
+`verify --root` re-checks a tree that already exists (for example after several
+`pack` runs into the same directory). It is read-only: it walks every ELF file,
+simulates ld.so resolution and optionally runs the loader. Dangling symlinks are
+reported as missing, and `--strict` makes non-root loader failures fatal.
+
+```sh
+ldking verify --root /out
+ldking verify --root /out --no-live    # simulation only
+```
 
 ### tree / show / patch
 
@@ -256,7 +273,21 @@ simulation is still enforced and a note is printed.
 
 ```json
 {
+  "schema_version": 1,
+  "tool": { "name": "ldking", "version": "0.1.0" },
   "out": "/out",
+  "sysroot": "/",
+  "verification": "ok",
+  "options": {
+    "ld_library_path": null,
+    "set_runpath": null,
+    "exclude": [],
+    "include": [],
+    "no_verify": false,
+    "no_find_fallback": false,
+    "no_env": false,
+    "strict_verify": false
+  },
   "glibc_required": "2.34",
   "binaries":  [ { "src": "/usr/local/bin/mytool", "dest": "/usr/local/bin/mytool" } ],
   "files":     [ { "src": "/usr/lib/x86_64-linux-gnu/libc.so.6", "dest": "/usr/lib/x86_64-linux-gnu/libc.so.6", "kind": "lib" } ],
@@ -264,6 +295,14 @@ simulation is still enforced and a note is printed.
   "patches":   [ { "dest": "/usr/local/bin/mytool", "old_runpath": "/opt/broken", "new_runpath": "$ORIGIN" } ],
   "warnings":  []
 }
+```
+
+`out`/`sysroot` are canonical paths, `schema_version` is bumped on breaking
+changes, `verification` is `ok` or `skipped` (`--no-verify`), and `options`
+records the effective inputs. CI can therefore assert:
+
+```sh
+jq -e '.verification == "ok" and (.warnings | length) == 0' manifest.json
 ```
 
 ## Limitations
@@ -275,7 +314,9 @@ simulation is still enforced and a note is printed.
 - Patching supports little-endian ELF only (big-endian parsing works, patching refuses).
 - The non-root verification runs the loader with a host overlay and is approximate: it
   emits a warning instead of failing (the in-tree simulation is still enforced). Run as
-  root in Docker for the exact `chroot` check.
+  root in Docker for the exact `chroot` check, or pass `--strict-verify`.
+- `LD_LIBRARY_PATH` from the environment participates in resolution (as it does for
+  `ld.so`) unless `--no-env` is given; the source is reported as a warning.
 - The last-resort whole-tree search is a heuristic: it is bounded, deterministic and
   validated, but for strict reproducibility pass `--no-find-fallback` in CI.
 

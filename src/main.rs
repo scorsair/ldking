@@ -66,7 +66,7 @@ enum Command {
     Pack {
         /// Binary(ies) to pack: repeat the flag, list several values after one
         /// flag, or use braces (`--binary /usr/bin/{bash,less}`)
-        #[arg(short = 'b', long = "binary", required = true, num_args = 1.., value_name = "PATH")]
+        #[arg(short = 'b', long = "binary", num_args = 1.., value_name = "PATH")]
         binaries: Vec<PathBuf>,
         /// Target directory (becomes an image root: contains usr/, lib/, ...)
         #[arg(short = 'o', long = "out", alias = "root")]
@@ -101,9 +101,28 @@ enum Command {
         /// Disable the last-resort filesystem search for unresolved sonames
         #[arg(long)]
         no_find_fallback: bool,
-        /// Print the plan and exit without writing anything
+        /// Ignore LD_LIBRARY_PATH from the process environment
+        #[arg(long)]
+        no_env: bool,
+        /// Treat approximate (non-root) verification failures as fatal
+        #[arg(long)]
+        strict_verify: bool,
+        /// Print the plan and warnings, then exit without writing anything
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Verify an already assembled tree: every ELF dependency must resolve
+    /// inside it (read-only, useful after several packs into one root)
+    Verify {
+        /// Tree root to check
+        #[arg(long, value_name = "DIR")]
+        root: PathBuf,
+        /// Skip the live loader check
+        #[arg(long)]
+        no_live: bool,
+        /// Treat approximate (non-root) loader failures as fatal
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -141,6 +160,8 @@ fn run(cli: Cli) -> Result<()> {
             manifest,
             no_verify,
             no_find_fallback,
+            no_env,
+            strict_verify,
             dry_run,
         } => {
             // Expand brace expressions here: `RUN` uses /bin/sh, which does not
@@ -160,9 +181,16 @@ fn run(cli: Cli) -> Result<()> {
                 manifest,
                 no_verify,
                 no_find_fallback,
+                no_env,
+                strict_verify,
                 dry_run,
             })
         }
+        Command::Verify {
+            root,
+            no_live,
+            strict,
+        } => cmd_verify(&root, no_live, strict),
     }
 }
 
@@ -286,7 +314,7 @@ fn cmd_show(path: &Path, sysroot: &Path) -> Result<()> {
 }
 
 fn cmd_tree(path: &Path, sysroot: &Path, ld_library_path: Option<&str>) -> Result<()> {
-    let mut ctx = SearchContext::new(sysroot, ld_library_path);
+    let mut ctx = SearchContext::new(sysroot, ld_library_path, true);
     let info = load_binary(path, sysroot)?;
     println!("{}", info.image_path);
     walk_tree(
@@ -373,7 +401,13 @@ struct PackArgs {
     manifest: Option<PathBuf>,
     no_verify: bool,
     no_find_fallback: bool,
+    no_env: bool,
+    strict_verify: bool,
     dry_run: bool,
+}
+
+fn out_is_inside_sysroot(out: &Path, sysroot: &Path) -> bool {
+    sysroot != Path::new("/") && out.starts_with(sysroot)
 }
 
 /// Safety rails for the output directory: never write to `/`, never write
@@ -389,6 +423,13 @@ fn guard_out(out: &Path, sysroot: &Path, plan: &planner::PackPlan) -> Result<()>
         bail!(
             "output directory {} equals sysroot — this would modify the source tree",
             out_c.display()
+        );
+    }
+    if out_is_inside_sysroot(&out_c, &sys_c) {
+        bail!(
+            "output directory {} is inside sysroot {} — this would modify the source tree",
+            out_c.display(),
+            sys_c.display()
         );
     }
     for it in &plan.items {
@@ -412,7 +453,10 @@ fn guard_out(out: &Path, sysroot: &Path, plan: &planner::PackPlan) -> Result<()>
 }
 
 fn cmd_pack(a: PackArgs) -> Result<()> {
-    let mut ctx = SearchContext::new(&a.sysroot, a.ld_library_path.as_deref())
+    if a.binaries.is_empty() && a.files.is_empty() {
+        bail!("nothing to pack: pass at least one --binary or --file");
+    }
+    let mut ctx = SearchContext::new(&a.sysroot, a.ld_library_path.as_deref(), !a.no_env)
         .with_deep_search(!a.no_find_fallback);
     // Never let the deep search pick up files from the output tree itself.
     let out_abs = a.out.canonicalize().unwrap_or_else(|_| a.out.clone());
@@ -468,8 +512,18 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
 
     print_plan(&plan);
 
+    // Surface planner warnings before anything else: they explain why a
+    // dependency may be missing (e.g. an unresolvable soname) and matter even
+    // for --dry-run.
+    if !plan.warnings.is_empty() {
+        eprintln!("\nwarnings:");
+        for w in &plan.warnings {
+            eprintln!("  - {w}");
+        }
+    }
+
     if a.dry_run {
-        println!("\ndry run: nothing written");
+        println!("\ndry run: nothing written (repair and verification not run)");
         return Ok(());
     }
 
@@ -482,24 +536,122 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
 
     apply_patches(&a.out, &mut plan)?;
 
-    // Surface planner warnings before verification: they explain why a
-    // dependency may be missing (e.g. an unresolvable soname).
-    if !plan.warnings.is_empty() {
-        eprintln!("\nwarnings:");
-        for w in &plan.warnings {
-            eprintln!("  - {w}");
-        }
-    }
-
     // Repair is part of building a working tree and always runs; --no-verify
     // only relaxes the final simulation/loader check.
-    verify_tree(&a.out, &mut plan, &opts, !a.no_verify)?;
+    verify_tree(&a.out, &mut plan, &opts, !a.no_verify, a.strict_verify)?;
 
     if let Some(mpath) = &a.manifest {
-        write_manifest(mpath, &a.out, &plan)?;
+        let verification = if a.no_verify { "skipped" } else { "ok" };
+        write_manifest(mpath, &a.out, &a, &plan, verification)?;
     }
 
     Ok(())
+}
+
+/// Read-only verification of an assembled tree (no repair).
+fn cmd_verify(root: &Path, no_live: bool, strict: bool) -> Result<()> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("resolve {}", root.display()))?;
+    if !root.is_dir() {
+        bail!("{} is not a directory", root.display());
+    }
+    let conf_dirs =
+        ldconf::parse_ld_conf(&root, &root.join("etc/ld.so.conf"), 0).unwrap_or_default();
+    let objects = collect_tree_objects(&root)?;
+    if objects.is_empty() {
+        bail!("no ELF objects found under {}", root.display());
+    }
+
+    let mut missing = 0usize;
+    for obj in &objects {
+        for needed in &obj.needed {
+            if !resolvable_in_root(&root, needed, obj, &conf_dirs) {
+                eprintln!("missing: `{needed}` (required by {})", obj.dest);
+                missing += 1;
+            }
+        }
+    }
+    if missing > 0 {
+        bail!(
+            "verification failed: {missing} unresolved dependenc(ies) in {}",
+            root.display()
+        );
+    }
+    println!(
+        "checked {} ELF object(s): all dependencies resolve inside the tree",
+        objects.len()
+    );
+
+    if !no_live {
+        live_check(&root, &objects, strict)?;
+    }
+    Ok(())
+}
+
+/// Walk a tree and describe every regular ELF file inside it. Symlinks are
+/// not followed (their targets are visited directly), and kernel pseudo
+/// filesystems at the root are skipped.
+fn collect_tree_objects(root: &Path) -> Result<Vec<planner::PlannedObject>> {
+    use std::io::Read;
+
+    fn is_elf(path: &Path) -> bool {
+        let mut magic = [0u8; 4];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+            && &magic == b"\x7fELF"
+    }
+
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), "/".to_string())];
+    let mut visited = 0usize;
+    while let Some((dir, image_dir)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > 500_000 {
+                bail!("tree is too large (>500000 entries)");
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let image = if image_dir == "/" {
+                format!("/{name}")
+            } else {
+                format!("{image_dir}/{name}")
+            };
+            if ft.is_dir() {
+                if image_dir == "/" && matches!(name.as_str(), "proc" | "sys" | "dev" | "run") {
+                    continue;
+                }
+                stack.push((entry.path(), image));
+            } else if ft.is_file() && is_elf(&entry.path()) {
+                let Ok(info) = elfinfo::ElfInfo::load(&entry.path(), image.clone()) else {
+                    continue;
+                };
+                let kind = if info.interp.is_some() {
+                    Kind::Binary
+                } else {
+                    Kind::Lib
+                };
+                out.push(planner::PlannedObject {
+                    dest: image,
+                    src: entry.path(),
+                    kind,
+                    machine: info.machine,
+                    needed: info.needed,
+                    rpath: info.rpath,
+                    runpath: info.runpath,
+                    interp: info.interp,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn print_plan(plan: &planner::PackPlan) {
@@ -598,11 +750,13 @@ fn resolvable_in_root(
         None => "/".to_string(),
     };
 
+    // Follow symlinks: a dangling libfoo.so.1 alias must not count as a
+    // resolved dependency just because the link itself exists.
     let host_has = |dir: &str| -> bool {
         out.join(dir.trim_start_matches('/'))
             .join(needed)
-            .symlink_metadata()
-            .is_ok_and(|m| !m.file_type().is_dir())
+            .metadata()
+            .is_ok_and(|m| m.is_file())
     };
 
     // path-like DT_NEEDED
@@ -642,9 +796,10 @@ fn verify_tree(
     out: &Path,
     plan: &mut planner::PackPlan,
     opts: &PackOptions,
-    strict: bool,
+    check: bool,
+    strict_verify: bool,
 ) -> Result<()> {
-    let conf_dirs = ldconf::parse_ld_conf(&out.join("etc/ld.so.conf"), 0).unwrap_or_default();
+    let conf_dirs = ldconf::parse_ld_conf(out, &out.join("etc/ld.so.conf"), 0).unwrap_or_default();
     let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
     let includes: std::collections::HashSet<&String> = opts.user_includes.iter().collect();
 
@@ -691,7 +846,7 @@ fn verify_tree(
                      drop --set-runpath",
                     obj.dest
                 );
-                if strict {
+                if check {
                     bail!("verification failed: {msg}");
                 }
                 eprintln!("warning: {msg}");
@@ -728,7 +883,7 @@ fn verify_tree(
                          with `--file SRC[:DEST]`",
                         obj.dest
                     );
-                    if strict {
+                    if check {
                         bail!("verification failed: {msg}");
                     }
                     eprintln!("warning: {msg}");
@@ -839,7 +994,7 @@ fn verify_tree(
                             }
                             None => {
                                 let msg = format!("cannot repair `{soname}` for {obj_dest}: {err}");
-                                if strict {
+                                if check {
                                     bail!("verification failed: {msg}");
                                 }
                                 eprintln!("warning: {msg}");
@@ -863,7 +1018,7 @@ fn verify_tree(
                     "`{needed}` (required by {}) does not resolve inside the target tree",
                     obj.dest
                 );
-                if strict {
+                if check {
                     bail!("verification failed: {msg}");
                 }
                 eprintln!("warning: {msg}");
@@ -872,10 +1027,10 @@ fn verify_tree(
         }
     }
 
-    if strict {
+    if check {
         println!("verification: all dependencies resolve inside the tree");
         // 4. live check with the real loader
-        live_check(out, plan)?;
+        live_check(out, &plan.objects, strict_verify)?;
     } else {
         if unresolved > 0 {
             eprintln!("warning: {unresolved} unresolved dependenc(ies) after repair");
@@ -937,9 +1092,9 @@ fn link_into_default_dir(
     )))
 }
 
-fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
+fn live_check(out: &Path, objects: &[planner::PlannedObject], strict_verify: bool) -> Result<()> {
     let is_root = uid0();
-    for obj in plan.objects.iter().filter(|o| o.kind == Kind::Binary) {
+    for obj in objects.iter().filter(|o| o.kind == Kind::Binary) {
         let Some(interp) = &obj.interp else {
             println!("verify {}: static binary, nothing to check", obj.dest);
             continue;
@@ -1007,7 +1162,7 @@ fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
                 .iter()
                 .any(|m| out_text.contains(m));
                 if bad {
-                    if is_root {
+                    if is_root || strict_verify {
                         bail!(
                             "verification failed for {} (loader reported missing libraries)",
                             obj.dest
@@ -1015,12 +1170,13 @@ fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
                     }
                     eprintln!(
                         "warning: approximate verification for {} reports missing libraries; \
-                         run as root for the exact chroot check (the in-tree simulation passed)",
+                         run as root for the exact chroot check, or pass --strict-verify \
+                         to fail (the in-tree simulation passed)",
                         obj.dest
                     );
                 }
                 if !o.status.success() {
-                    if is_root {
+                    if is_root || strict_verify {
                         bail!(
                             "verification failed for {}: loader exited with {}",
                             obj.dest,
@@ -1029,12 +1185,24 @@ fn live_check(out: &Path, plan: &planner::PackPlan) -> Result<()> {
                     }
                     eprintln!(
                         "warning: approximate verification for {} exited with {} \
-                         (run as root for the exact chroot check)",
+                         (run as root for the exact chroot check, or pass --strict-verify)",
                         obj.dest, o.status
                     );
                 }
             }
-            Err(e) => bail!("verification failed for {}: {e}", obj.dest),
+            // A spawn failure means the loader could not be started at all
+            // (cross-arch target, chroot without CAP_SYS_CHROOT, non-executable
+            // interpreter). That is not evidence of a broken tree, so warn and
+            // let the strict in-tree simulation stand.
+            Err(e) => {
+                if strict_verify {
+                    bail!("verification failed for {}: {e}", obj.dest);
+                }
+                eprintln!(
+                    "warning: could not live-check {}: {e} (the in-tree simulation passed)",
+                    obj.dest
+                );
+            }
         }
     }
     Ok(())
@@ -1060,13 +1228,75 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn write_manifest(path: &Path, out_root: &Path, plan: &planner::PackPlan) -> Result<()> {
+fn json_opt_str(value: Option<&str>) -> String {
+    match value {
+        Some(v) => format!("\"{}\"", json_escape(v)),
+        None => "null".to_string(),
+    }
+}
+
+fn json_string_array(values: &[String]) -> String {
+    let items: Vec<String> = values
+        .iter()
+        .map(|v| format!("\"{}\"", json_escape(v)))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn write_manifest(
+    path: &Path,
+    out_root: &Path,
+    args: &PackArgs,
+    plan: &planner::PackPlan,
+    verification: &str,
+) -> Result<()> {
+    let canonical_out = std::fs::canonicalize(out_root).unwrap_or_else(|_| out_root.to_path_buf());
+    let canonical_sysroot =
+        std::fs::canonicalize(&args.sysroot).unwrap_or_else(|_| args.sysroot.clone());
     let mut s = String::new();
     s.push_str("{\n");
+    s.push_str("  \"schema_version\": 1,\n");
+    s.push_str(&format!(
+        "  \"tool\": {{\"name\": \"ldking\", \"version\": \"{}\"}},\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     s.push_str(&format!(
         "  \"out\": \"{}\",\n",
-        json_escape(&out_root.display().to_string())
+        json_escape(&canonical_out.display().to_string())
     ));
+    s.push_str(&format!(
+        "  \"sysroot\": \"{}\",\n",
+        json_escape(&canonical_sysroot.display().to_string())
+    ));
+    s.push_str(&format!(
+        "  \"verification\": \"{}\",\n",
+        json_escape(verification)
+    ));
+    s.push_str("  \"options\": {\n");
+    s.push_str(&format!(
+        "    \"ld_library_path\": {},\n",
+        json_opt_str(args.ld_library_path.as_deref())
+    ));
+    s.push_str(&format!(
+        "    \"set_runpath\": {},\n",
+        json_opt_str(args.set_runpath.as_deref())
+    ));
+    s.push_str(&format!(
+        "    \"exclude\": {},\n",
+        json_string_array(&args.exclude)
+    ));
+    s.push_str(&format!(
+        "    \"include\": {},\n",
+        json_string_array(&args.include)
+    ));
+    s.push_str(&format!("    \"no_verify\": {},\n", args.no_verify));
+    s.push_str(&format!(
+        "    \"no_find_fallback\": {},\n",
+        args.no_find_fallback
+    ));
+    s.push_str(&format!("    \"no_env\": {},\n", args.no_env));
+    s.push_str(&format!("    \"strict_verify\": {}\n", args.strict_verify));
+    s.push_str("  },\n");
     match plan.glibc_required {
         Some((mj, mn)) => s.push_str(&format!("  \"glibc_required\": \"{mj}.{mn}\",\n")),
         None => s.push_str("  \"glibc_required\": null,\n"),
@@ -1168,4 +1398,29 @@ fn uid0() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn output_inside_sysroot_is_rejected() {
+        assert!(out_is_inside_sysroot(
+            Path::new("/srv/root/out"),
+            Path::new("/srv/root")
+        ));
+        assert!(out_is_inside_sysroot(
+            Path::new("/srv/root"),
+            Path::new("/srv/root")
+        ));
+        assert!(!out_is_inside_sysroot(
+            Path::new("/srv/rootfs"),
+            Path::new("/srv/root")
+        ));
+        assert!(!out_is_inside_sysroot(
+            Path::new("/tmp/out"),
+            Path::new("/")
+        ));
+    }
 }

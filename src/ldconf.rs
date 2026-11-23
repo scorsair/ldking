@@ -5,9 +5,12 @@ use std::path::Path;
 /// - one directory per line, `#` comments, blank lines
 /// - `include GLOB` directives (glob expanded, sorted like ldconfig does)
 ///
+/// `sysroot` is the tree the configuration belongs to: absolute include
+/// patterns are resolved inside it, never against the host filesystem.
+///
 /// Returns image-space directory paths (made absolute: relative entries are
 /// treated as relative to `/`, matching how distro configs are written).
-pub fn parse_ld_conf(path: &Path, depth: usize) -> Result<Vec<String>> {
+pub fn parse_ld_conf(sysroot: &Path, path: &Path, depth: usize) -> Result<Vec<String>> {
     let mut dirs = Vec::new();
     if depth > 16 {
         return Ok(dirs);
@@ -21,18 +24,29 @@ pub fn parse_ld_conf(path: &Path, depth: usize) -> Result<Vec<String>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("include") {
+        // Only the `include` keyword, not `includedir`.
+        let include = line
+            .strip_prefix("include")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+        if let Some(rest) = include {
             let pattern = rest.trim();
             if pattern.is_empty() {
                 continue;
             }
-            let pattern = make_abs(pattern);
-            if let Ok(entries) = glob_like(&pattern) {
+            // Resolve the glob inside the sysroot: absolute config paths are
+            // image paths, relative ones are relative to the including file.
+            let host_pattern = if pattern.starts_with('/') {
+                sysroot.join(pattern.trim_start_matches('/'))
+            } else {
+                path.parent().unwrap_or(sysroot).join(pattern)
+            };
+            let pattern_s = host_pattern.to_string_lossy().into_owned();
+            if let Ok(entries) = glob_like(&pattern_s) {
                 // ldconfig sorts include matches
                 let mut entries = entries;
                 entries.sort();
                 for e in entries {
-                    dirs.extend(parse_ld_conf(Path::new(&e), depth + 1)?);
+                    dirs.extend(parse_ld_conf(sysroot, Path::new(&e), depth + 1)?);
                 }
             }
             continue;
@@ -50,8 +64,9 @@ fn make_abs(p: &str) -> String {
     }
 }
 
-/// Minimal glob supporting `*`, `?` and `**` via a hand-rolled matcher over
-/// directory listings (avoids pulling in the `glob` crate).
+/// Minimal glob supporting `*` and `?` via a hand-rolled matcher over
+/// directory listings (avoids pulling in the `glob` crate). Paths are host
+/// paths here: the caller has already rebased the pattern into the sysroot.
 fn glob_like(pattern: &str) -> Result<Vec<String>> {
     let (dir_part, file_pat) = match pattern.rfind('/') {
         Some(0) => ("/", &pattern[1..]),
@@ -59,14 +74,8 @@ fn glob_like(pattern: &str) -> Result<Vec<String>> {
         None => (".", pattern),
     };
     if !file_pat.contains('*') && !file_pat.contains('?') {
-        // literal path
-        let p = if pattern.starts_with('/') {
-            pattern.to_string()
-        } else {
-            format!("/{pattern}")
-        };
-        return Ok(if Path::new(&p).exists() {
-            vec![p]
+        return Ok(if Path::new(pattern).exists() {
+            vec![pattern.to_string()]
         } else {
             vec![]
         });
@@ -123,5 +132,44 @@ mod tests {
         assert!(!wildcard_match("*.conf", "libc.txt"));
         assert!(wildcard_match("a?c", "abc"));
         assert!(wildcard_match("*", "anything"));
+    }
+
+    #[test]
+    fn include_is_resolved_inside_the_sysroot() {
+        let sysroot = std::env::temp_dir().join(format!("ldking-ldconf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sysroot);
+        std::fs::create_dir_all(sysroot.join("etc/ld.so.conf.d")).unwrap();
+        std::fs::write(
+            sysroot.join("etc/ld.so.conf"),
+            "include /etc/ld.so.conf.d/*.conf\n/usr/local/lib\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sysroot.join("etc/ld.so.conf.d/vendor.conf"),
+            "# vendor\n/opt/vendor/lib64\n",
+        )
+        .unwrap();
+
+        let dirs = parse_ld_conf(&sysroot, &sysroot.join("etc/ld.so.conf"), 0).unwrap();
+        assert!(dirs.contains(&"/opt/vendor/lib64".to_string()), "{dirs:?}");
+        assert!(dirs.contains(&"/usr/local/lib".to_string()), "{dirs:?}");
+        assert!(
+            dirs.iter().all(|d| !d.starts_with("/etc/")),
+            "host include leaked: {dirs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&sysroot);
+    }
+
+    #[test]
+    fn includedir_keyword_is_not_include() {
+        let sysroot = std::env::temp_dir().join(format!("ldking-ldconf2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sysroot);
+        std::fs::create_dir_all(&sysroot).unwrap();
+        let conf = sysroot.join("ld.so.conf");
+        std::fs::write(&conf, "includedir /opt/x\n").unwrap();
+        let dirs = parse_ld_conf(&sysroot, &conf, 0).unwrap();
+        assert_eq!(dirs, vec!["/includedir /opt/x".to_string()]);
+        let _ = std::fs::remove_dir_all(&sysroot);
     }
 }

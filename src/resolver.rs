@@ -43,32 +43,23 @@ pub struct SearchContext {
 }
 
 impl SearchContext {
-    pub fn new(sysroot: &Path, ld_library_path: Option<&str>) -> Self {
+    /// `use_env` controls whether `LD_LIBRARY_PATH` from the process
+    /// environment participates (the explicit `ld_library_path` always wins).
+    pub fn new(sysroot: &Path, ld_library_path: Option<&str>, use_env: bool) -> Self {
         let sysroot = sysroot
             .canonicalize()
             .unwrap_or_else(|_| sysroot.to_path_buf());
-        let mut conf_dirs = parse_ld_conf(&sysroot.join("etc/ld.so.conf"), 0).unwrap_or_default();
-        if let Ok(rd) = std::fs::read_dir(sysroot.join("etc/ld.so.conf.d")) {
-            let mut files: Vec<_> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
-                .collect();
-            files.sort();
-            for f in files {
-                if let Ok(mut d) = parse_ld_conf(&f, 1) {
-                    conf_dirs.append(&mut d);
-                }
-            }
-        }
+        let mut conf_dirs =
+            parse_ld_conf(&sysroot, &sysroot.join("etc/ld.so.conf"), 0).unwrap_or_default();
         // dedupe preserving order
         let mut seen = HashSet::new();
         conf_dirs.retain(|d| seen.insert(d.clone()));
 
         // ld.so honours LD_LIBRARY_PATH; so do we unless the user overrides it.
+        let env_llp = std::env::var("LD_LIBRARY_PATH").ok();
         let llp_source = ld_library_path
             .map(|s| s.to_string())
-            .or_else(|| std::env::var("LD_LIBRARY_PATH").ok());
+            .or_else(|| if use_env { env_llp.clone() } else { None });
         let llp = llp_source
             .map(|s| {
                 s.split([':', ';'])
@@ -80,7 +71,7 @@ impl SearchContext {
 
         let ld_cache = load_ldconfig_cache(&sysroot);
 
-        Self {
+        let mut ctx = Self {
             sysroot,
             ld_library_path: llp,
             conf_dirs,
@@ -90,7 +81,18 @@ impl SearchContext {
             deep_search_skip: Vec::new(),
             notes: Vec::new(),
             deep_cache: std::collections::HashMap::new(),
+        };
+        if ld_library_path.is_none()
+            && use_env
+            && let Some(v) = env_llp
+            && !v.is_empty()
+        {
+            ctx.notes.push(format!(
+                "using LD_LIBRARY_PATH from the environment: {v} \
+                 (pass --no-env for reproducible resolution)"
+            ));
         }
+        ctx
     }
 
     /// Enable/disable the last-resort filesystem search for sonames.
@@ -576,7 +578,7 @@ mod tests {
             eprintln!("skipping: ldconfig -p failed");
             return;
         }
-        let ctx = SearchContext::new(Path::new("/"), None);
+        let ctx = SearchContext::new(Path::new("/"), None, true);
         assert!(!ctx.ld_cache.is_empty(), "ldconfig cache should be parsed");
         assert!(
             ctx.ld_cache.iter().any(|e| e.soname == "libc.so.6"),

@@ -643,6 +643,31 @@ fn ld_library_path_env_is_honoured() {
         copied.iter().any(|p| p.ends_with("libadd3.so")),
         "{copied:?}"
     );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("using LD_LIBRARY_PATH from the environment"),
+        "the env source must be reported"
+    );
+
+    // --no-env ignores the variable: resolution fails again.
+    let out = Command::new(ldking())
+        .args([
+            "pack",
+            "-b",
+            fix.main.to_str().unwrap(),
+            "-o",
+            root.to_str().unwrap(),
+            "--no-env",
+            "--no-find-fallback",
+        ])
+        .env("LD_LIBRARY_PATH", &libdir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "--no-env must ignore LD_LIBRARY_PATH"
+    );
+    assert!(stderr.contains("cannot resolve `libadd3.so`"), "{stderr}");
 
     let _ = std::fs::remove_dir_all(&fix.dir);
     let _ = std::fs::remove_dir_all(&libdir);
@@ -1280,4 +1305,208 @@ fn corrupt_elf_is_an_error_not_a_panic() {
     assert!(!stderr.contains("panicked"), "patcher panicked:\n{stderr}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bundle with no binaries (plugins/data only) is valid.
+#[test]
+fn pack_accepts_file_only_bundle() {
+    let root = unique_dir("file-only");
+    let src = std::env::temp_dir().join(format!("ldking-plugin-{}.cfg", std::process::id()));
+    std::fs::write(&src, b"plugin config").unwrap();
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "--file",
+        src.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    let copied = walk(&root);
+    assert!(
+        copied
+            .iter()
+            .any(|p| p.ends_with(&format!("ldking-plugin-{}.cfg", std::process::id()))),
+        "{copied:?}"
+    );
+
+    // Nothing at all is still an error.
+    let (_, err, ok) = pack_out(&["pack", "-o", root.to_str().unwrap()]);
+    assert!(!ok, "pack without inputs must fail");
+    assert!(err.contains("nothing to pack"), "stderr:\n{err}");
+
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// --dry-run must surface resolution warnings instead of printing a clean plan.
+#[test]
+fn dry_run_reports_unresolved_dependencies() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("dryrun");
+    let libdir = unique_dir("dryrun-lib");
+    std::fs::create_dir_all(libdir.join("lib")).unwrap();
+    std::fs::rename(&fix.lib, libdir.join("lib/libadd3.so")).unwrap();
+    let root = unique_dir("dryrun-out");
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--dry-run",
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "dry run failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        err.contains("cannot resolve `libadd3.so`"),
+        "dry run hid the unresolved dependency, stderr:\n{err}"
+    );
+    assert!(out.contains("dry run: nothing written"), "stdout:\n{out}");
+    assert!(!root.exists(), "dry run created the output tree");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&libdir);
+}
+
+/// `verify --root` checks an existing tree, including dangling symlinks.
+#[test]
+fn verify_root_checks_existing_tree() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("verify-root");
+    let root = unique_dir("verify-root-out");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let (out, err, ok) = pack_out(&["verify", "--root", root.to_str().unwrap()]);
+    assert!(
+        ok,
+        "verify failed on a good tree\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(out.contains("all dependencies resolve"), "stdout:\n{out}");
+
+    // Replace the copied library with a dangling symlink: the link exists,
+    // its target does not. Verification must not accept it.
+    let lib = walk(&root)
+        .into_iter()
+        .find(|p| p.ends_with("libadd3.so"))
+        .expect("copied library");
+    std::fs::remove_file(&lib).unwrap();
+    std::os::unix::fs::symlink("/nonexistent/libadd3.so", &lib).unwrap();
+
+    let (out, err, ok) = pack_out(&["verify", "--root", root.to_str().unwrap()]);
+    assert!(!ok, "verify accepted a dangling symlink\nstdout:\n{out}");
+    assert!(err.contains("missing: `libadd3.so`"), "stderr:\n{err}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A loader that cannot be spawned (e.g. non-executable interpreter) is a
+/// warning by default and a failure with --strict.
+#[test]
+fn verify_strict_controls_live_check_failures() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let fix = build_fixture("verify-strict");
+    let root = unique_dir("verify-strict-out");
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+
+    let loader = walk(&root)
+        .into_iter()
+        .find(|p| p.contains("ld-linux"))
+        .expect("copied loader");
+    std::fs::set_permissions(&loader, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let (out, err, ok) = pack_out(&["verify", "--root", root.to_str().unwrap()]);
+    assert!(
+        ok,
+        "a spawn failure must be non-fatal by default\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    assert!(
+        err.contains("could not live-check") || err.contains("approximate"),
+        "expected a warning, stderr:\n{err}"
+    );
+
+    let (_, err, ok) = pack_out(&["verify", "--root", root.to_str().unwrap(), "--strict"]);
+    assert!(!ok, "--strict must fail when the loader cannot run");
+    assert!(
+        err.contains("verification failed") || err.contains("could not live-check"),
+        "stderr:\n{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The manifest is a versioned contract with the effective options and the
+/// verification status.
+#[test]
+fn manifest_has_schema_and_options() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("manifest-schema");
+    let root = unique_dir("manifest-schema-out");
+    let manifest = std::env::temp_dir().join(format!(
+        "ldking-manifest-schema-{}.json",
+        std::process::id()
+    ));
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--no-verify",
+        "--no-find-fallback",
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    let m = std::fs::read_to_string(&manifest).unwrap();
+    for key in [
+        "\"schema_version\": 1",
+        "\"tool\": {\"name\": \"ldking\"",
+        "\"out\":",
+        "\"sysroot\":",
+        "\"verification\": \"skipped\"",
+        "\"options\":",
+        "\"no_verify\": true",
+        "\"no_find_fallback\": true",
+    ] {
+        assert!(m.contains(key), "manifest is missing {key}:\n{m}");
+    }
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&manifest);
 }
