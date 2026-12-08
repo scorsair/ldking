@@ -99,6 +99,15 @@ fn show(path: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// `show` prints `rpath:` or `runpath:`, depending on which dynamic tag the
+/// toolchain emitted. RHEL/Oracle Linux linkers often use DT_RPATH.
+fn show_has_path_value(show: &str, value: &str) -> bool {
+    show.lines().any(|line| {
+        let line = line.trim();
+        (line.starts_with("rpath:") || line.starts_with("runpath:")) && line.ends_with(value)
+    })
+}
+
 fn unique_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("ldking-root-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
@@ -1142,7 +1151,7 @@ fn set_runpath_is_kept_when_it_resolves() {
         .find(|p| p.ends_with("/main"))
         .unwrap();
     let s = show(Path::new(&main_dest));
-    assert!(s.contains("runpath:       $ORIGIN"), "show:\n{s}");
+    assert!(show_has_path_value(&s, "$ORIGIN"), "show:\n{s}");
     let st = Command::new(&main_dest).status().unwrap();
     assert_eq!(st.code(), Some(6));
 
@@ -1185,7 +1194,7 @@ fn set_runpath_is_not_silently_overwritten() {
         .expect("binary was copied before verification");
     let s = show(Path::new(&main_dest));
     assert!(
-        s.contains("runpath:       /custom"),
+        show_has_path_value(&s, "/custom"),
         "explicit value was rewritten: show:\n{s}"
     );
 
@@ -1253,7 +1262,7 @@ fn rd64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-/// Point DT_RUNPATH at an offset far outside DT_STRSZ.
+/// Point DT_RPATH/DT_RUNPATH at an offset far outside DT_STRSZ.
 fn corrupt_runpath_offset(path: &Path) {
     let mut b = std::fs::read(path).unwrap();
     let phoff = rd64(&b, 0x20) as usize;
@@ -1269,13 +1278,14 @@ fn corrupt_runpath_offset(path: &Path) {
     let (off, size) = dynamic.expect("no PT_DYNAMIC");
     for i in 0..size / 16 {
         let o = off + i * 16;
-        if rd64(&b, o) == 29 {
+        let tag = rd64(&b, o);
+        if tag == 29 || tag == 15 {
             b[o + 8..o + 16].copy_from_slice(&0x00ff_fff0u64.to_le_bytes());
             std::fs::write(path, b).unwrap();
             return;
         }
     }
-    panic!("fixture has no DT_RUNPATH");
+    panic!("fixture has no DT_RPATH/DT_RUNPATH");
 }
 
 /// A corrupted dynstr offset must produce an error, never a panic.
