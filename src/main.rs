@@ -144,6 +144,13 @@ enum Command {
         /// Write a JSON manifest of the operation
         #[arg(long, value_name = "PATH")]
         manifest: Option<PathBuf>,
+        /// Copy bytes exactly: no R[UN]PATH repair and no ELF edits.
+        /// md5 of every regular file is verified; a mismatch exits 3
+        #[arg(long)]
+        no_patch: bool,
+        /// With --no-patch: fail if dependencies do not resolve without repair
+        #[arg(long)]
+        check: bool,
         /// Skip the final resolution simulation/loader check (rpath repair still runs)
         #[arg(long)]
         no_verify: bool,
@@ -214,6 +221,8 @@ fn run(cli: Cli) -> Result<()> {
             set_runpath,
             files,
             manifest,
+            no_patch,
+            check,
             no_verify,
             no_find_fallback,
             no_env,
@@ -236,6 +245,8 @@ fn run(cli: Cli) -> Result<()> {
                 set_runpath,
                 files,
                 manifest,
+                no_patch,
+                check,
                 no_verify,
                 no_find_fallback,
                 no_env,
@@ -466,6 +477,8 @@ struct PackArgs {
     set_runpath: Option<String>,
     files: Vec<String>,
     manifest: Option<PathBuf>,
+    no_patch: bool,
+    check: bool,
     no_verify: bool,
     no_find_fallback: bool,
     no_env: bool,
@@ -523,6 +536,22 @@ fn guard_out(out: &Path, sysroot: &Path, plan: &planner::PackPlan) -> Result<()>
 fn cmd_pack(a: PackArgs) -> Result<()> {
     if a.binaries.is_empty() && a.files.is_empty() {
         usage_bail!("nothing to pack: pass at least one --binary or --file");
+    }
+    if a.no_patch && a.set_runpath.is_some() {
+        usage_bail!(
+            "--no-patch cannot be combined with --set-runpath (that would modify ELF files)"
+        );
+    }
+    if a.check && !a.no_patch {
+        usage_bail!("--check requires --no-patch");
+    }
+    if a.no_patch && a.strict_verify {
+        usage_bail!(
+            "--strict-verify is not used with --no-patch; use --check for a fatal resolution check"
+        );
+    }
+    if a.no_patch && a.no_verify && a.check {
+        usage_bail!("--no-verify cannot be combined with --check");
     }
     let mut ctx = SearchContext::new(&a.sysroot, a.ld_library_path.as_deref(), !a.no_env)
         .with_deep_search(!a.no_find_fallback);
@@ -602,7 +631,7 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
         return Ok(());
     }
 
-    copier::materialize(&a.out, &plan.items)?;
+    let digests = copier::materialize(&a.out, &plan.items, a.no_patch)?;
     if !a.quiet {
         println!(
             "\npacked {} file(s) into {}",
@@ -611,22 +640,70 @@ fn cmd_pack(a: PackArgs) -> Result<()> {
         );
     }
 
-    apply_patches(&a.out, &mut plan, a.quiet)?;
+    if !a.no_patch {
+        apply_patches(&a.out, &mut plan, a.quiet)?;
+    }
 
-    // Repair is part of building a working tree and always runs; --no-verify
-    // only relaxes the final simulation/loader check.
-    verify_tree(
-        &a.out,
-        &mut plan,
-        &opts,
-        !a.no_verify,
-        a.strict_verify,
-        a.quiet,
-    )?;
+    // Repair is part of building a working tree and always runs in patch mode;
+    // --no-verify only relaxes the final simulation/loader check. In as-is mode
+    // nothing is repaired, and --check controls whether unresolved deps fail.
+    let repair = !a.no_patch;
+    let check = if a.no_patch { a.check } else { !a.no_verify };
+    if a.no_patch && a.no_verify {
+        say!(
+            a.quiet,
+            "verification skipped (--no-verify): no repairs, loader not run"
+        );
+    } else {
+        verify_tree(
+            &a.out,
+            &mut plan,
+            &opts,
+            check,
+            a.strict_verify,
+            a.quiet,
+            repair,
+        )?;
+    }
+
+    let mismatches: Vec<&copier::FileDigest> = digests.iter().filter(|d| !d.ok).collect();
+    if a.no_patch {
+        if !a.quiet {
+            println!(
+                "md5: {}/{} identical",
+                digests.len() - mismatches.len(),
+                digests.len()
+            );
+        }
+        for d in &mismatches {
+            eprintln!("md5 mismatch: {} (size {})", d.dest, d.size);
+        }
+    }
 
     if let Some(mpath) = &a.manifest {
-        let verification = if a.no_verify { "skipped" } else { "ok" };
-        write_manifest(mpath, &a.out, &a, &plan, verification)?;
+        let verification = if a.no_patch {
+            "as-is"
+        } else if a.no_verify {
+            "skipped"
+        } else {
+            "ok"
+        };
+        write_manifest(
+            mpath,
+            &a.out,
+            &a,
+            &plan,
+            verification,
+            &digests,
+            mismatches.len(),
+        )?;
+    }
+
+    if !mismatches.is_empty() {
+        verify_bail!(
+            "md5 verification failed for {} file(s); see the manifest for details",
+            mismatches.len()
+        );
     }
 
     Ok(())
@@ -830,6 +907,7 @@ fn verify_tree(
     check: bool,
     strict_verify: bool,
     quiet: bool,
+    repair: bool,
 ) -> Result<()> {
     let mut tree_ctx = resolver::SearchContext::new(out, None, false);
     let excludes: std::collections::HashSet<&String> = opts.user_excludes.iter().collect();
@@ -857,6 +935,10 @@ fn verify_tree(
     // 1. simulate + collect repairs: obj dest -> [(soname, search dir)]
     let mut repairs: std::collections::BTreeMap<String, Vec<(String, String)>> = Default::default();
     for obj in &plan.objects {
+        // As-is mode never repairs: section 3 below reports unresolved deps.
+        if !repair {
+            break;
+        }
         let obj_dir = paths::dir_of(&obj.info.image_path).to_string();
         for needed in &obj.info.needed {
             if excludes.contains(&needed) && !includes.contains(&needed) {
@@ -920,7 +1002,7 @@ fn verify_tree(
     // missing ones. If the new value does not fit into the ELF (no spare
     // dynstr space), fall back to exposing the libraries from a directory the
     // loader searches by default, via relative symlinks.
-    if !repairs.is_empty() {
+    if repair && !repairs.is_empty() {
         say!(quiet, "\nrepairing rpath:");
         for (obj_dest, missing) in &repairs {
             let obj = plan
@@ -1049,19 +1131,34 @@ fn verify_tree(
     }
 
     if check {
-        say!(
-            quiet,
-            "verification: all dependencies resolve inside the tree"
-        );
-        // 4. live check with the real loader
-        live_check(out, &plan.objects, strict_verify, quiet)?;
-    } else {
+        if repair {
+            say!(
+                quiet,
+                "verification: all dependencies resolve inside the tree"
+            );
+            // 4. live check with the real loader
+            live_check(out, &plan.objects, strict_verify, quiet)?;
+        } else {
+            say!(
+                quiet,
+                "verification: as-is, all dependencies resolve; loader not run"
+            );
+        }
+    } else if repair {
         if unresolved > 0 {
             eprintln!("warning: {unresolved} unresolved dependenc(ies) after repair");
         }
         say!(
             quiet,
             "verification skipped (--no-verify): repairs applied, loader check not run"
+        );
+    } else {
+        if unresolved > 0 {
+            eprintln!("warning: {unresolved} unresolved dependenc(ies) without repair (as-is)");
+        }
+        say!(
+            quiet,
+            "verification skipped (--no-patch): no repairs, loader not run"
         );
     }
     Ok(())
@@ -1293,7 +1390,11 @@ fn write_manifest(
     args: &PackArgs,
     plan: &planner::PackPlan,
     verification: &str,
+    digests: &[copier::FileDigest],
+    mismatches: usize,
 ) -> Result<()> {
+    let by_dest: std::collections::HashMap<&str, &copier::FileDigest> =
+        digests.iter().map(|d| (d.dest.as_str(), d)).collect();
     let canonical_out = std::fs::canonicalize(out_root).unwrap_or_else(|_| out_root.to_path_buf());
     let canonical_sysroot =
         std::fs::canonicalize(&args.sysroot).unwrap_or_else(|_| args.sysroot.clone());
@@ -1316,6 +1417,18 @@ fn write_manifest(
         "  \"verification\": \"{}\",\n",
         json_escape(verification)
     ));
+    s.push_str(&format!(
+        "  \"mode\": \"{}\",\n",
+        if args.no_patch { "as-is" } else { "patch" }
+    ));
+    if args.no_patch {
+        s.push_str("  \"integrity\": {\n");
+        s.push_str("    \"algorithm\": \"md5\",\n");
+        s.push_str(&format!("    \"verified\": {},\n", mismatches == 0));
+        s.push_str(&format!("    \"files\": {},\n", digests.len()));
+        s.push_str(&format!("    \"mismatches\": {}\n", mismatches));
+        s.push_str("  },\n");
+    }
     s.push_str("  \"options\": {\n");
     s.push_str(&format!(
         "    \"ld_library_path\": {},\n",
@@ -1339,7 +1452,9 @@ fn write_manifest(
         args.no_find_fallback
     ));
     s.push_str(&format!("    \"no_env\": {},\n", args.no_env));
-    s.push_str(&format!("    \"strict_verify\": {}\n", args.strict_verify));
+    s.push_str(&format!("    \"strict_verify\": {},\n", args.strict_verify));
+    s.push_str(&format!("    \"no_patch\": {},\n", args.no_patch));
+    s.push_str(&format!("    \"check\": {}\n", args.check));
     s.push_str("  },\n");
     match plan.glibc_required {
         Some((mj, mn)) => s.push_str(&format!("  \"glibc_required\": \"{mj}.{mn}\",\n")),
@@ -1353,10 +1468,15 @@ fn write_manifest(
         .filter(|o| o.kind == Kind::Binary)
         .collect();
     for (i, o) in bins.iter().enumerate() {
+        let extra = by_dest
+            .get(o.info.image_path.as_str())
+            .map(|d| format!(", \"size\": {}, \"md5\": \"{}\"", d.size, d.md5))
+            .unwrap_or_default();
         s.push_str(&format!(
-            "    {{\"src\": \"{}\", \"dest\": \"{}\"}}{}\n",
+            "    {{\"src\": \"{}\", \"dest\": \"{}\"{}}}{}\n",
             json_escape(&o.info.real_path.display().to_string()),
             json_escape(&o.info.image_path),
+            extra,
             if i + 1 < bins.len() { "," } else { "" }
         ));
     }
@@ -1374,11 +1494,16 @@ fn write_manifest(
             Kind::Interp => "interp",
             Kind::Binary => "bin",
         };
+        let extra = by_dest
+            .get(it.dest.as_str())
+            .map(|d| format!(", \"size\": {}, \"md5\": \"{}\"", d.size, d.md5))
+            .unwrap_or_default();
         s.push_str(&format!(
-            "    {{\"src\": \"{}\", \"dest\": \"{}\", \"kind\": \"{}\"}}{}\n",
+            "    {{\"src\": \"{}\", \"dest\": \"{}\", \"kind\": \"{}\"{}}}{}\n",
             json_escape(&it.src.as_ref().unwrap().display().to_string()),
             json_escape(&it.dest),
             kind,
+            extra,
             if i + 1 < files.len() { "," } else { "" }
         ));
     }

@@ -80,6 +80,15 @@ fn pack_out(args: &[&str]) -> (String, String, bool) {
     )
 }
 
+fn run_code(args: &[&str]) -> (String, String, i32) {
+    let out = Command::new(ldking()).args(args).output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
 fn show(path: &Path) -> String {
     let out = Command::new(ldking())
         .arg("show")
@@ -1505,6 +1514,11 @@ fn manifest_has_schema_and_options() {
     ] {
         assert!(m.contains(key), "manifest is missing {key}:\n{m}");
     }
+    assert!(m.contains("\"mode\": \"patch\""), "manifest:\n{m}");
+    assert!(
+        !m.contains("\"integrity\""),
+        "patch mode must not hash:\n{m}"
+    );
 
     let _ = std::fs::remove_dir_all(&fix.dir);
     let _ = std::fs::remove_dir_all(&root);
@@ -1637,4 +1651,197 @@ fn quiet_suppresses_informational_output() {
     assert!(out.trim().is_empty(), "quiet verify stdout:\n{out}");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `--no-patch` must copy bytes verbatim: the original broken RUNPATH stays,
+/// md5(src) == md5(dest), and the manifest records the as-is integrity block.
+#[test]
+fn no_patch_preserves_md5_and_manifest() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("nopatch");
+    let root = unique_dir("nopatch-out");
+    let manifest = std::env::temp_dir().join(format!(
+        "ldking-nopatch-manifest-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&manifest);
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-patch",
+        "--no-env",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("md5:"), "stdout:\n{out}");
+    assert!(
+        out.contains("verification skipped (--no-patch)"),
+        "stdout:\n{out}"
+    );
+
+    let copied = walk(&root);
+    let main_dest = copied
+        .iter()
+        .find(|p| p.ends_with("/main"))
+        .expect("packed binary")
+        .clone();
+    let lib_dest = copied
+        .iter()
+        .find(|p| p.ends_with("libadd3.so"))
+        .expect("packed lib")
+        .clone();
+
+    assert_eq!(
+        std::fs::read(&fix.main).unwrap(),
+        std::fs::read(&main_dest).unwrap(),
+        "binary bytes changed"
+    );
+    assert_eq!(
+        std::fs::read(&fix.lib).unwrap(),
+        std::fs::read(&lib_dest).unwrap(),
+        "library bytes changed"
+    );
+
+    // The broken build-time RUNPATH must still be there: no repair in as-is mode.
+    let s = show(Path::new(&main_dest));
+    assert!(s.contains("original/path"), "runpath was modified:\n{s}");
+
+    let m = std::fs::read_to_string(&manifest).unwrap();
+    assert!(m.contains("\"mode\": \"as-is\""), "manifest:\n{m}");
+    assert!(m.contains("\"algorithm\": \"md5\""), "manifest:\n{m}");
+    assert!(m.contains("\"verified\": true"), "manifest:\n{m}");
+    assert!(m.contains("\"mismatches\": 0"), "manifest:\n{m}");
+    assert!(m.contains("\"md5\":"), "manifest:\n{m}");
+    assert!(m.contains("\"patches\": ["), "manifest:\n{m}");
+    assert!(!m.contains("\"new_runpath\""), "manifest:\n{m}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&manifest);
+}
+
+#[test]
+fn no_patch_rejects_set_runpath() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("nopatch-setrp");
+    let root = unique_dir("nopatch-setrp-out");
+    let (out, err, code) = run_code(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-patch",
+        "--set-runpath",
+        "$ORIGIN",
+    ]);
+    assert_eq!(code, 2, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(err.contains("cannot be combined"), "stderr:\n{err}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn no_patch_check_fails_on_broken_rpath() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("nopatch-check");
+    let root = unique_dir("nopatch-check-out");
+    let (out, err, code) = run_code(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-patch",
+        "--check",
+        "--no-env",
+    ]);
+    assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(err.contains("does not resolve"), "stderr:\n{err}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn no_patch_no_verify_check_conflict() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("nopatch-conflict");
+    let root = unique_dir("nopatch-conflict-out");
+    let (out, err, code) = run_code(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-patch",
+        "--no-verify",
+        "--check",
+    ]);
+    assert_eq!(code, 2, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(err.contains("cannot be combined"), "stderr:\n{err}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `--no-patch --no-verify` skips even the resolution simulation, but md5 is
+/// still computed and verified.
+#[test]
+fn no_patch_no_verify_skips_resolution_but_keeps_md5() {
+    if !have_cc() {
+        eprintln!("skipping: no cc");
+        return;
+    }
+    let fix = build_fixture("nopatch-noverify");
+    let root = unique_dir("nopatch-noverify-out");
+    let manifest = std::env::temp_dir().join(format!(
+        "ldking-nopatch-noverify-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&manifest);
+
+    let (out, err, ok) = pack_out(&[
+        "pack",
+        "-b",
+        fix.main.to_str().unwrap(),
+        "-o",
+        root.to_str().unwrap(),
+        "--no-patch",
+        "--no-verify",
+        "--no-env",
+        "--manifest",
+        manifest.to_str().unwrap(),
+    ]);
+    assert!(ok, "pack failed\nstdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("md5:"), "stdout:\n{out}");
+    assert!(
+        !err.contains("does not resolve"),
+        "resolution check ran despite --no-verify:\nstderr:\n{err}"
+    );
+    let m = std::fs::read_to_string(&manifest).unwrap();
+    assert!(m.contains("\"verified\": true"), "manifest:\n{m}");
+    assert!(m.contains("\"mode\": \"as-is\""), "manifest:\n{m}");
+
+    let _ = std::fs::remove_dir_all(&fix.dir);
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&manifest);
 }

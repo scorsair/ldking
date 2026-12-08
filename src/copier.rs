@@ -1,8 +1,20 @@
 use crate::paths::relative_to;
 use crate::planner::PlanItem;
 use anyhow::{Context, Result, bail};
+use md5::{Digest, Md5};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// md5 of one copied regular file. `ok` is false when the number of bytes
+/// read or written does not match the source/destination size.
+#[derive(Debug)]
+pub struct FileDigest {
+    pub dest: String,
+    pub size: u64,
+    pub md5: String,
+    pub ok: bool,
+}
 
 /// Materialise the plan into `root`. The directory may be missing or already
 /// contain files: packing is a deterministic, idempotent merge — only the
@@ -11,7 +23,7 @@ use std::path::{Path, PathBuf};
 /// Symlinks are created first (shallow paths first), then regular files, so
 /// directory symlinks such as `/lib64 -> usr/lib64` exist before any file is
 /// placed beneath them.
-pub fn materialize(root: &Path, items: &[PlanItem]) -> Result<()> {
+pub fn materialize(root: &Path, items: &[PlanItem], hash: bool) -> Result<Vec<FileDigest>> {
     fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
 
     let mut links: Vec<&PlanItem> = items.iter().filter(|i| i.link_target.is_some()).collect();
@@ -20,10 +32,15 @@ pub fn materialize(root: &Path, items: &[PlanItem]) -> Result<()> {
         create_link(root, item)?;
     }
 
+    let mut digests = Vec::new();
     for item in items.iter().filter(|i| i.src.is_some()) {
-        create_file(root, item)?;
+        if hash {
+            digests.push(create_file_hashed(root, item)?);
+        } else {
+            create_file(root, item)?;
+        }
     }
-    Ok(())
+    Ok(digests)
 }
 
 /// Map an image path to a host path, refusing `..` components as a last line
@@ -139,4 +156,75 @@ fn create_file(root: &Path, item: &PlanItem) -> Result<()> {
     fs::copy(src, &dest)
         .with_context(|| format!("copy {} -> {}", src.display(), dest.display()))?;
     Ok(())
+}
+
+/// Copy one regular file and compute md5 over the bytes as they are written.
+/// Content is never modified; permissions are copied from the source.
+fn create_file_hashed(root: &Path, item: &PlanItem) -> Result<FileDigest> {
+    let dest = host_dest(root, &item.dest)?;
+    let parent = dest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| root.to_path_buf());
+    fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
+
+    let src = match &item.src {
+        Some(s) => s,
+        None => bail!("plan item {} has no source", item.dest),
+    };
+    if dest
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        fs::remove_file(&dest)?;
+    }
+
+    let mut input = fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let meta = input
+        .metadata()
+        .with_context(|| format!("stat {}", src.display()))?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&dest)
+        .with_context(|| format!("create {}", dest.display()))?;
+
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input
+            .read(&mut buf)
+            .with_context(|| format!("read {}", src.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        output
+            .write_all(&buf[..n])
+            .with_context(|| format!("write {}", dest.display()))?;
+        total += n as u64;
+    }
+    output
+        .flush()
+        .with_context(|| format!("flush {}", dest.display()))?;
+    drop(output);
+
+    fs::set_permissions(&dest, meta.permissions())
+        .with_context(|| format!("chmod {}", dest.display()))?;
+    let dest_len = fs::metadata(&dest)
+        .with_context(|| format!("stat {}", dest.display()))?
+        .len();
+    let md5 = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    Ok(FileDigest {
+        dest: item.dest.clone(),
+        size: total,
+        md5,
+        ok: total == meta.len() && dest_len == total,
+    })
 }

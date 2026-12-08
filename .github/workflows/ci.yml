@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 env:
@@ -110,3 +110,14 @@ jobs:
         run: |
           docker run --rm -v "$PWD/dist/ldking-linux-amd64:/ldking:ro" \
             gcr.io/distroless/static-debian12 /ldking --version
+
+  docs:
+    name: Docs (markdownlint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: markdownlint
+        run: npx --yes markdownlint-cli2@0.14.0
