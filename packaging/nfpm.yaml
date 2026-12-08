@@ -1,0 +1,17 @@
+name: ldking
+arch: amd64
+platform: linux
+version: __VERSION__
+release: "1"
+section: utils
+priority: optional
+maintainer: Stanislav Garifullin <sgarifullin@outlook.com>
+description: Copy an ELF binary with its full dependency closure and repair R[UN]PATH when needed.
+vendor: scorsair
+homepage: https://github.com/scorsair/ldking
+license: MIT
+contents:
+  - src: dist/ldking-linux-amd64
+    dst: /usr/bin/ldking
+    file_info:
+      mode: 0755

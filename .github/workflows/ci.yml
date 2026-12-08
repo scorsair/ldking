@@ -95,6 +95,21 @@ jobs:
           fi
           cd dist && sha256sum -c ldking-linux-amd64.sha256
 
+      - name: Install nfpm
+        run: |
+          NFPM_VERSION=2.49.0
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          tarball="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSLo "/tmp/${tarball}" "${base}/${tarball}"
+          curl -fsSLo /tmp/nfpm_checksums.txt "${base}/checksums.txt"
+          (cd /tmp && grep "  ${tarball}$" nfpm_checksums.txt | sha256sum -c -)
+          tar -xzf "/tmp/${tarball}" -C /tmp nfpm
+          sudo install -m 0755 /tmp/nfpm /usr/local/bin/nfpm
+          nfpm --version
+
+      - name: Build and verify packages
+        run: make packages verify-packages CONTAINER=docker
+
       - name: Pack smoke test and manifest schema
         run: |
           ./dist/ldking-linux-amd64 pack -b /bin/true -o /tmp/tree --manifest /tmp/manifest.json

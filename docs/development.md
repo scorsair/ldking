@@ -22,7 +22,10 @@ C compiler is available.
 | `make test` | Release tests on the musl target |
 | `make check` | `cargo fmt --check` and `cargo clippy -D warnings` |
 | `make dist` | Static artifact, versioned copy and SHA-256 files in `dist/` |
+| `make packages` | `.deb` and `.rpm` via nfpm, with SHA-256 files |
 | `make verify` | Runs the artifact in Oracle Linux 9 and distroless/static |
+| `make verify-packages` | Installs deb/rpm in `debian:12` and `oraclelinux:9` |
+| `make release` | `dist` + `packages` |
 | `make clean` | Removes build output and `dist/` |
 
 `make build` needs the musl target:
@@ -30,6 +33,22 @@ C compiler is available.
 ```sh
 rustup target add x86_64-unknown-linux-musl
 ```
+
+## Packaging
+
+`make packages` renders `packaging/nfpm.yaml` with the version from `Cargo.toml`
+and builds:
+
+```text
+dist/ldking_<version>-1_amd64.deb
+dist/ldking-<version>-1.x86_64.rpm
+```
+
+It uses nfpm 2.49.0. If it is not on `PATH`, pass `NFPM=/path/to/nfpm`.
+`make verify-packages` installs both packages in containers and runs
+`ldking --version`; set `CONTAINER=docker` on machines without podman.
+
+The packages are unsigned; their `.sha256` files are published next to them.
 
 ## Oracle Linux 9 / RHEL 9
 
@@ -58,8 +77,8 @@ are recreated as directory symlinks, so `PT_INTERP` paths such as
 - `ci` — fmt, clippy, tests, release build, smoke pack.
 - `msrv` — build and test on Rust 1.88.
 - `oraclelinux9` — build and test inside `oraclelinux:9`.
-- `static-musl` — `make dist`, musl tests, static assertion, manifest schema,
-  run in Oracle Linux 9 and distroless/static.
+- `static-musl` — `make dist`, musl tests, static assertion, deb/rpm build and
+  install smoke tests, manifest schema, run in Oracle Linux 9 and distroless/static.
 - `docs` — markdownlint for `README.md` and `docs/`.
 
 ## Project layout
@@ -75,6 +94,7 @@ are recreated as directory symlinks, so `PT_INTERP` paths such as
 | `src/paths.rs` | Image-path mapping and normalisation |
 | `src/ldconf.rs` | `ld.so.conf` and `ldconfig -p` handling |
 | `src/brace.rs` | Brace expansion for CLI arguments |
+| `packaging/nfpm.yaml` | deb/rpm package template |
 | `tests/cli.rs` | End-to-end tests with compiled fixtures |
 
 ## Adding a test
@@ -94,7 +114,8 @@ tables and commands; every fenced block needs a language.
 
 ## Release
 
-1. `make dist` builds the static artifact and checksums.
-2. `make verify` runs it in Oracle Linux 9 and distroless/static.
-3. Tag the release and upload `dist/ldking-linux-amd64`,
-   `dist/ldking-<version>-linux-amd64` and their `.sha256` files.
+1. `make dist packages` builds the static artifact and both packages with checksums.
+2. `make verify` runs the binary in Oracle Linux 9 and distroless/static.
+3. `make verify-packages` installs the deb/rpm in `debian:12` and `oraclelinux:9`.
+4. Tag the release. The Release workflow uploads `dist/ldking*`, including the
+   binary, `.deb`, `.rpm` and their `.sha256` files.

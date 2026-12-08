@@ -24,6 +24,30 @@ install -m 0755 ldking-linux-amd64 /usr/local/bin/ldking
 
 Pin `VERSION` in real builds. Verify the checksum before installing.
 
+## Packages
+
+Every release includes an unsigned `.deb` and `.rpm`. The binary is static, so
+the packages have no dependencies:
+
+```sh
+# Debian / Ubuntu
+sudo dpkg -i ldking_1.0.0-1_amd64.deb
+
+# Oracle Linux / RHEL / Fedora
+sudo rpm -i ldking-1.0.0-1.x86_64.rpm
+
+ldking --version
+```
+
+Each package has a matching `.sha256` file next to it:
+
+```sh
+sha256sum -c ldking_1.0.0-1_amd64.deb.sha256
+```
+
+Packages are not GPG-signed. Verify the checksum, or build from source if your
+policy requires a signed artefact.
+
 ## Verify the installation
 
 ```sh

@@ -23,6 +23,9 @@ install -m 0755 ldking-linux-amd64 /usr/local/bin/ldking
 
 Other options: [installation](docs/installation.md).
 
+Release packages (`.deb`, `.rpm`) are attached to every release; see
+[Packages](docs/installation.md#packages).
+
 ## Quick start
 
 ```sh
